@@ -1,0 +1,472 @@
+================================================================================
+ĐỊNH LÝ CAP VÀ SỰ ĐÁNH ĐỔI TRONG HỆ THỐNG PHÂN TÁN (.NET VERSION)
+================================================================================
+
+Tìm hiểu Định lý CAP để hiểu vì sao hệ thống phân tán không thể đạt đồng thời 
+ba yếu tố Consistency (Nhất quán), Availability (Sẵn sàng) và Partition Tolerance 
+(Chịu phân mảnh mạng), từ đó đưa ra quyết định kiến trúc phù hợp.
+
+--------------------------------------------------------------------------------
+I. NỘI DUNG BÀI HỌC
+--------------------------------------------------------------------------------
+
+1. LỜI MỞ ĐẦU
+"Cáp quang biển bị đứt làm đôi, ngăn cách hoàn toàn Database giữa hai vùng địa lý 
+— bạn sẽ cho người dùng xem dữ liệu cũ để ứng dụng luôn chạy, hay chấp nhận báo lỗi 
+để bảo vệ tính chính xác tuyệt đối?" — một Senior Engineer đặt câu hỏi khi phỏng 
+vấn. Một Mid-level Developer đáp: "Em sẽ cho hệ thống tiếp tục phục vụ dữ liệu cũ 
+để người dùng không bị gián đoạn." Câu trả lời đúng về tư duy availability nhưng 
+thiếu chiều sâu về consistency: nếu hai vùng dữ liệu lệch nhau mà không có cơ chế 
+giải quyết xung đột, hệ thống có thể gây ra double spending (chi tiêu kép) hoặc 
+mất dữ liệu — vấn đề nằm ở đánh đổi kiến trúc, không phải ở dòng code.
+
+Bài học triển khai một cụm DB hai node — US và SG — bằng ASP.NET Core, mỗi node phục 
+vụ user theo region và đồng bộ chéo qua link sync, chạy bằng Docker Compose:
+- Phần 2.1: thực hành dựng hai node, dùng docker network disconnect để mô phỏng 
+  partition và quan sát đánh đổi consistency vs availability ở chế độ CP và AP, 
+  rồi nối lại link để thấy eventual consistency (nhất quán cuối cùng).
+- Phần 2.2: lý thuyết hệ thống hoá định lý CAP — vì sao partition là bất khả kháng, 
+  CP/AP nghĩa là gì trong thực tế — kèm các edge case điển hình.
+
+--------------------------------------------------------------------------------
+2. CÁC KHÁI NIỆM CỐT LÕI
+Bài tuân theo Thực hành dẫn dắt Lý thuyết. Học viên tự tay cắt mạng giữa hai node, 
+quan sát phản ứng của dữ liệu khi partition và lúc nối lại, rồi quay về phần lý 
+thuyết để đối chiếu định nghĩa với những kết quả thực nghiệm.
+
+2.1. THỰC HÀNH
+
+2.1.1. Chuẩn bị source code và môi trường
+- Mục đích: lấy source code và dựng cụm hai node DB (US + SG) để mô phỏng partition 
+  và quan sát đánh đổi CP/AP.
+- Source: StarCi-Academy/sd-1-fundamentals-of-system-design-2-cap-theorem-and-tradeoffs 
+  trên GitHub; Docker Compose và file hands-on nằm trong thư mục .docker tại root repo.
+
+* Các bước thực hiện:
+# Bước 1: Clone repository về máy local
+git clone https://github.com/StarCi-Academy/sd-1-fundamentals-of-system-design-2-cap-theorem-and-tradeoffs.git
+
+# Bước 2: Vào thư mục chứa file compose của bài học
+cd sd-1-fundamentals-of-system-design-2-cap-theorem-and-tradeoffs
+
+
+2.1.2. Kiến trúc / thành phần
+- Database Node US (Node US): node lưu trữ giả lập tại khu vực Mỹ, phục vụ user 
+  vùng US và đồng bộ sang SG.
+- Database Node SG (Node SG): node lưu trữ giả lập tại khu vực Singapore, phục vụ 
+  user vùng SG và đồng bộ sang US.
+
+* Bảng phân bổ cổng và vai trò:
++-------------------+-----------------+----------------------------------------+
+| Thành phần        | Cổng (Port)     | Vai trò                                |
++-------------------+-----------------+----------------------------------------+
+| Database Node US  | 6900            | Xử lý tại US và đồng bộ sang SG.       |
++-------------------+-----------------+----------------------------------------+
+| Database Node SG  | 6901            | Xử lý tại SG và đồng bộ sang US.       |
++-------------------+-----------------+----------------------------------------+
+
+Mô hình:
+                 [Docker network - link sync]
+User US ----> Node US <=====================> Node SG <---- User SG
+                      (Cắt bằng docker cmd)
+(Hình 1: Hai node US và SG độc lập (mỗi node phục vụ user theo region) đồng bộ chéo 
+qua link sync; link này bị cắt khi `docker network disconnect` để mô phỏng partition.)
+
+
+2.1.3. Giải thích code và bản chất
+Trọng tâm: vì sao một dòng code — nhánh MODE — quyết định hệ thống là CP hay AP, 
+và vì sao partition buộc phải chọn một trong hai.
+
+2.1.3.1. NodeService.cs — nơi encode toàn bộ định lý CAP
+Dưới đây là file logic nghiệp vụ cốt lõi của Database Node, xử lý cập nhật số dư 
+và đồng bộ qua HTTP Client.
+
+--------------------------------------------------
+using System.Net.Http.Json;
+
+namespace DbNode;
+
+public class NodeService
+{
+    private long _balance;
+    private readonly object _lock = new();
+
+    private readonly string _nodeName;
+    private readonly string[] _peers;
+    private readonly string _mode; // "CP" hoặc "AP"
+    private readonly HttpClient _http;
+    private readonly ILogger<NodeService> _logger;
+
+    public NodeService(IHttpClientFactory httpFactory, IConfiguration config, ILogger<NodeService> logger)
+    {
+        _logger = logger;
+        _nodeName = Environment.GetEnvironmentVariable("NODE_NAME") ?? "Node US";
+        _mode = (Environment.GetEnvironmentVariable("MODE") ?? "CP").ToUpperInvariant();
+        
+        // Đọc danh sách các Node ngang hàng (Peers) cấu hình trong môi trường
+        _peers = (Environment.GetEnvironmentVariable("PEERS") ?? "")
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        _balance = long.TryParse(Environment.GetEnvironmentVariable("INITIAL_BALANCE"), out var b) && b > 0 ? b : 1000;
+        
+        // Khởi tạo HttpClient kết nối với các peer. Timeout 2 giây cực kỳ quan trọng!
+        _http = httpFactory.CreateClient("peer");
+    }
+
+    public string Mode => _mode;
+    public string[] Peers => _peers;
+    public string NodeName => _nodeName;
+
+    public async Task<long> TransferAsync(long amount)
+    {
+        if (_mode == "CP")
+        {
+            // CHẾ ĐỘ CP: Đồng bộ (Sync) dữ liệu sang tất cả các Node khác trước.
+            // Nếu có sự cố đứt mạng (Partition), SyncToPeersAsync sẽ ném Exception và huỷ bỏ giao dịch.
+            await SyncToPeersAsync(amount);
+            
+            long bal;
+            lock (_lock) { _balance += amount; bal = _balance; }
+            _logger.LogInformation("[CP] transfer {Amount} committed, balance={Balance}", amount, bal);
+            return bal;
+        }
+        
+        // CHẾ ĐỘ AP: Cập nhật bộ nhớ cục bộ ngay lập tức để hệ thống luôn Sẵn sàng.
+        long apBal;
+        lock (_lock) { _balance += amount; apBal = _balance; }
+        
+        // Bắn tác vụ đồng bộ ngầm bất đồng bộ (Fire-and-Forget)
+        _ = SyncToPeersAsync(amount).ContinueWith(
+            t => _logger.LogWarning("[AP] background sync failed: {Error}", t.Exception?.Message),
+            TaskContinuationOptions.OnlyOnFaulted);
+            
+        _logger.LogInformation("[AP] transfer {Amount} committed locally, balance={Balance}", amount, apBal);
+        return apBal;
+    }
+
+    // Node ngang hàng gọi vào đây để cộng dồn số tiền đã đồng bộ
+    public long ApplySync(long amount)
+    {
+        long bal;
+        lock (_lock) { _balance += amount; bal = _balance; }
+        _logger.LogInformation("[sync] applied {Amount} from peer, balance={Balance}", amount, bal);
+        return bal;
+    }
+
+    // Cơ chế Reconcile (Anti-Entropy) của chế độ AP khi mạng bình thường trở lại
+    public long ApplyReconcile(long peerBalance)
+    {
+        lock (_lock)
+        {
+            // Áp dụng thuật toán Last-Write-Wins (ở mức cơ bản nhất: lấy giá trị lớn nhất)
+            if (peerBalance > _balance)
+            {
+                _logger.LogInformation("[reconcile] adopt peer balance {Peer} (was {Old})", peerBalance, _balance);
+                _balance = peerBalance;
+            }
+            return _balance;
+        }
+    }
+
+    public long Balance()
+    {
+        lock (_lock) { return _balance; }
+    }
+
+    // Gửi yêu cầu đồng bộ trực tiếp (Blocking Call) tới tất cả các node khác
+    private async Task SyncToPeersAsync(long amount)
+    {
+        var tasks = _peers.Select(async peer =>
+        {
+            var res = await _http.PostAsJsonAsync($"{peer}/internal/sync", new { amount });
+            res.EnsureSuccessStatusCode();
+        });
+        
+        // Task.WhenAll sẽ đợi tất cả các task hoàn thành, ném lỗi ngay khi 1 peer thất bại
+        await Task.WhenAll(tasks);
+    }
+
+    // Định kỳ đẩy trạng thái số dư tuyệt đối để tự động đồng bộ (best-effort)
+    public async Task ReconcileToPeersAsync()
+    {
+        var bal = Balance();
+        var tasks = _peers.Select(async peer =>
+        {
+            try { await _http.PostAsJsonAsync($"{peer}/internal/reconcile", new { balance = bal }); }
+            catch { /* Nuốt lỗi nếu mạng bị partition, vòng quét sau sẽ thử lại */ }
+        });
+        await Task.WhenAll(tasks);
+    }
+}
+--------------------------------------------------
+
+
+2.1.3.2. NodeController.cs — HTTP Endpoint nhận request
+Dưới đây là cách ASP.NET Core đón nhận request từ phía Client và điều hướng logic:
+
+--------------------------------------------------
+using Microsoft.AspNetCore.Mvc;
+
+namespace DbNode;
+
+[ApiController]
+[Route("")]
+public class NodeController : ControllerBase
+{
+    private readonly NodeService _node;
+
+    public NodeController(NodeService node) => _node = node;
+
+    public record TransferDto(long Amount);
+    public record ReconcileDto(long Balance);
+
+    [HttpPost("transfer")]
+    public async Task<IActionResult> Transfer([FromBody] TransferDto dto)
+    {
+        try
+        {
+            var bal = await _node.TransferAsync(dto.Amount);
+            var msg = _node.Mode == "AP" ? "Availability prioritized (AP)" : "Consistency guaranteed (CP)";
+            return Ok(new { status = "success", message = msg, newBalance = bal });
+        }
+        catch
+        {
+            // Trong chế độ CP, nếu đồng bộ lỗi -> phản hồi ngay mã HTTP 503
+            return StatusCode(503, new
+            {
+                statusCode = 503,
+                message = "Network Partition Detected: Cannot guarantee consistency. Transaction aborted to protect data.",
+            });
+        }
+    }
+
+    [HttpGet("balance")]
+    public IActionResult GetBalance() =>
+        Ok(new { balance = _node.Balance(), nodeName = _node.NodeName, mode = _node.Mode });
+
+    [HttpPost("internal/sync")]
+    public IActionResult Sync([FromBody] TransferDto dto) =>
+        Ok(new { applied = true, balance = _node.ApplySync(dto.Amount) });
+
+    [HttpPost("internal/reconcile")]
+    public IActionResult Reconcile([FromBody] ReconcileDto dto) =>
+        Ok(new { balance = _node.ApplyReconcile(dto.Balance) });
+}
+--------------------------------------------------
+
+
+2.1.3.3. Chi tiết Cấu hình docker-compose & Liên kết Biến môi trường
+----------------------------------------------------------------------
+Để chạy dịch vụ trên và cho phép Docker truyền tải các cấu hình động (`MODE`, `PEERS`) 
+vào ứng dụng .NET lúc khởi chạy, chúng ta viết file `compose.yaml`:
+
+* FILE: compose.yaml (Mô phỏng cụm US & SG nằm chung trong bridge network)
+-----------------------------------------------------------------------------
+name: 2-cap-theorem-and-tradeoffs-csharp
+
+services:
+  # DB Node đặt tại US, được map ra cổng host 6900
+  node-us:
+    build:
+      context: ../db-node
+    container_name: 2-cap-theorem-and-tradeoffs-node-us-csharp
+    environment:
+      - NODE_NAME=Node US
+      # Cấu hình Peers hướng tới tên domain cục bộ "node-sg" của container bên cạnh
+      - PEERS=http://node-sg:3000
+      - MODE=${MODE:-CP} # Đọc từ biến host shell, mặc định là CP
+      - INITIAL_BALANCE=1000
+    ports:
+      - "6900:3000"
+    restart: unless-stopped
+    networks:
+      2-cap-theorem-and-tradeoffs-network:
+        # Alias DNS giúp các container khác gọi bằng tên "node-us" thay vì IP
+        aliases: [node-us]
+
+  # DB Node đặt tại SG, được map ra cổng host 6901
+  node-sg:
+    build:
+      context: ../db-node
+    container_name: 2-cap-theorem-and-tradeoffs-node-sg-csharp
+    environment:
+      - NODE_NAME=Node SG
+      - PEERS=http://node-us:3000
+      - MODE=${MODE:-CP}
+      - INITIAL_BALANCE=1000
+    ports:
+      - "6901:3000"
+    restart: unless-stopped
+    networks:
+      2-cap-theorem-and-tradeoffs-network:
+        aliases: [node-sg]
+
+networks:
+  # Định nghĩa User-defined Bridge Network để kích hoạt DNS Server 127.0.0.11 của Docker
+  2-cap-theorem-and-tradeoffs-network:
+    name: 2-cap-theorem-and-tradeoffs-network-csharp
+    driver: bridge
+-----------------------------------------------------------------------------
+
+* LIÊN KẾT GIỮA FILE CẤU HÌNH VÀ CODE C#:
+1. **DNS Resolution:** Trong `node-us` env, cấu hình `PEERS=http://node-sg:3000`. 
+   Khi C# gọi `PostAsJsonAsync` sang URL này, nó sẽ gọi qua card mạng ảo. 
+   DNS Server của Docker (`127.0.0.11`) sẽ resolve hostname `node-sg` thành địa chỉ 
+   IP nội bộ của container `node-sg-csharp` trong bridge network.
+2. **Environment Variables:** Lệnh `Environment.GetEnvironmentVariable("MODE")` 
+   trong file `NodeService.cs` đọc trực tiếp giá trị cấu hình từ thẻ `environment` 
+   của `compose.yaml`.
+3. **Mô phỏng đứt cáp (Network Partition):** 
+   Khi chạy lệnh:
+   `docker network disconnect 2-cap-theorem-and-tradeoffs-network-csharp 2-cap-theorem-and-tradeoffs-node-sg-csharp`
+   Docker daemon sẽ cắt đứt card mạng nối container node-sg với mạng chung. 
+   Lúc này DNS không thể resolve và mọi request HTTP POST của `node-us` sang `node-sg` 
+   sẽ lập tức thất bại hoặc timeout sau 2 giây.
+
+
+2.1.4. Chuẩn bị & khởi chạy
+2.1.4.1. Điều kiện cần trước
+- Docker Desktop / Docker Engine + Compose plugin.
+- Windows: dùng Invoke-RestMethod trong PowerShell thay cho curl.
+
+2.1.4.2. Khởi động stack
+Mặc định hệ thống khởi chạy ở chế độ CP.
+docker compose up -d --build
+
+Sau khi chạy thành công, 2 node giả lập bắt đầu lắng nghe request ở cổng 6900 và 6901.
+
+
+2.1.5. Kiểm thử
+4 luồng thực nghiệm:
+- Luồng 1 - baseline (Không đứt mạng): Gọi chuyển tiền ở node US, gọi check số dư ở 
+  node SG -> cả hai node đều nhất quán dữ liệu ngay tức thì.
+- Luồng 2 - Consistency Priority (CP) khi đứt mạng: 
+  Cắt mạng node SG: `docker network disconnect 2-cap-theorem-and-tradeoffs-network-csharp 2-cap-theorem-and-tradeoffs-node-sg-csharp`.
+  Gọi chuyển tiền ở node US -> Nhận lỗi 503 vì hệ thống không thể sync sang SG. 
+  Dữ liệu được bảo vệ an toàn, không có tình trạng số dư US đổi mà SG giữ nguyên.
+- Luồng 3 - Availability Priority (AP):
+  Khởi động lại ở chế độ AP (`MODE=AP` trong compose.yaml).
+  Cắt mạng node SG -> Gọi chuyển tiền ở node US thành công. Tuy nhiên, check số dư 
+  ở US thấy tăng, check ở SG thấy số dư cũ (Data Divergence - lệch dữ liệu).
+  Kết nối lại mạng: `docker network connect 2-cap-theorem-and-tradeoffs-network-csharp 2-cap-theorem-and-tradeoffs-node-sg-csharp`.
+  Các tác vụ sync ngầm hoàn thành -> Số dư bên SG tự động cập nhật hội tụ khớp với US 
+  (Eventual Consistency).
+- Luồng 4 - AP chịu lỗi node sập (docker stop + docker start): 
+  Mô phỏng node sập hoàn toàn. Chế độ AP vẫn cho phép ghi nhận và sau khi node 
+  khởi động lại, cơ chế anti-entropy (chống hỗn loạn) sẽ sync bù dữ liệu.
+
+
+2.1.6. Dọn tài nguyên
+docker compose down -v
+
+
+2.1.7. Đọc thêm
+- PACELC Theorem: Ngay cả khi không có sự cố mạng (P), ta vẫn phải đánh đổi giữa 
+  Latency (L) và Consistency (C).
+- Quorum-based Consistency: Đọc/ghi nhất quán dựa trên đa số (majority) node xác nhận.
+- Conflict Resolution: Giải quyết xung đột dữ liệu AP bằng Vector Clocks, Last-Write-Wins.
+
+
+2.2. LÝ THUYẾT
+
+2.2.1. Bản chất
+Bản chất của định lý CAP là một ràng buộc vật lý trong mạng phân tán: Khi đứt kết nối 
+(Partition), một node không thể phân biệt giữa "máy chủ bên kia đã sập" và "máy chủ 
+bên kia vẫn chạy nhưng cáp mạng bị đứt". Do đó, node phải chọn lựa ngay lập tức:
+
+- CP (Consistency + Partition Tolerance): Thà báo lỗi (mất Availability) còn hơn 
+  để dữ liệu bị sai lệch. 
+- AP (Availability + Partition Tolerance): Luôn phản hồi thành công (Sẵn sàng phục vụ), 
+  chấp nhận dữ liệu giữa các node bị lệch tạm thời và sẽ đồng bộ lại sau (Eventual Consistency).
+
+*Chú ý:* Không tồn tại hệ thống CA trong thực tế Internet, bởi vì đứt mạng (P) là 
+bất khả kháng. Bạn chỉ có thể chọn CP hoặc AP khi có P xảy ra.
+
+
+2.2.2. Các trường hợp biên (edge cases) cần lưu ý
+- Phân mảnh mạng giả (False Partition): Node bị nghẽn CPU hoặc dừng hoạt động do 
+  Garbage Collection (GC Pause) quá lâu, khiến Load Balancer tưởng lầm node bị sập 
+  mạng và loại bỏ nhầm node khỏe.
+- Giải quyết xung đột (Conflict Resolution): Ở chế độ AP, khi mạng nối lại, làm 
+  sao để hợp nhất (merge) dữ liệu bị lệch giữa US và SG? (Ví dụ: Dùng cơ chế 
+  Last-Write-Wins - ghi đè theo timestamp, hoặc CRDT - tự động gộp dữ liệu).
+- Split-brain (Phân rã não bộ): Khi hệ thống CP bị chia đôi thành 2 nửa bằng nhau 
+  (2-2 trên cụm 4 node), không bên nào đạt được quá bán (Quorum), toàn bộ cụm sẽ 
+  ngừng nhận lệnh ghi để tránh việc cả 2 nửa tự bầu Leader và ghi dữ liệu mâu thuẫn.
+
+--------------------------------------------------------------------------------
+3. TỔNG KẾT & CÁC CÂU HỎI PHỎNG VẤN THƯỜNG GẶP
+--------------------------------------------------------------------------------
+
+- Câu hỏi 1: Tại sao trên Internet ta không thể chọn CA (Consistency & Availability)?
+  Trả lời: Internet luôn có rủi ro đứt cáp, mất gói tin (Partition - P). Khi có P, 
+  hoặc ta dừng phục vụ để đợi đồng bộ (mất A -> CP), hoặc ta tiếp tục phục vụ với 
+  dữ liệu lệch (mất C -> AP). CA chỉ tồn tại trên 1 máy đơn lẻ không kết nối mạng.
+
+- Câu hỏi 2: Trong hệ thống ngân hàng, bạn chọn CP hay AP? Tại sao?
+  Trả lời: Chọn CP. Thà từ chối giao dịch và báo lỗi tạm thời còn hơn để khách hàng 
+  rút tiền vượt quá số dư thực tế (Double Spending) do database các chi nhánh chưa kịp sync.
+
+- Câu hỏi 3: Eventual consistency là gì và khác gì strong consistency?
+  Trả lời: Strong consistency đảm bảo mọi client đọc ở bất kỳ node nào đều thấy 
+  dữ liệu mới nhất ngay lập tức. Eventual consistency chấp nhận dữ liệu lệch tạm thời, 
+  nhưng cam kết các node sẽ đồng bộ giống nhau sau khi dừng cập nhật.
+
+- Câu hỏi 4: PACELC mở rộng CAP như thế nào?
+  Trả lời: CAP chỉ nói khi có sự cố (P). PACELC bổ sung vế Else (E): Khi mạng bình 
+  thường, hệ thống vẫn phải đánh đổi giữa Latency (L - tốc độ) và Consistency (C - 
+  nhất quán). Ví dụ: Đọc ghi nhanh không cần đợi sync (Latency) vs Chờ sync xong mới 
+  phản hồi (Consistency).
+
+- Câu hỏi 5: Quorum với W + R > N đảm bảo strong consistency bằng cách nào?
+  Trả lời: W là số node cần xác nhận khi ghi, R là số node cần đọc, N là tổng số bản sao. 
+  Nếu W + R > N, tập node ghi và tập node đọc chắc chắn giao nhau ít nhất tại 1 node. 
+  Node giao nhau này sẽ chứa dữ liệu mới nhất, đảm bảo tính nhất quán mạnh.
+
+
+================================================================================
+II. TỔNG KẾT NHỮNG KIẾN THỨC CẦN NẮM VỮNG (.NET CHUYÊN SÂU)
+================================================================================
+
+Sau bài học này, là một lập trình viên .NET, bạn cần làm chủ các kỹ thuật cốt lõi sau:
+
+1. XỬ LÝ HTTP VÀ TIMEOUT TRONG HỆ THỐNG PHÂN TÁN
+- Cấu hình Timeout với HttpClient:
+  * Trong .NET, mặc định timeout của `HttpClient` là 100 giây. Trong hệ phân tán, 
+    con số này quá dài và sẽ gây nghẽn ThreadPool của ứng dụng (Thread Pool Starvation).
+  * Luôn sử dụng `CancellationTokenSource(TimeSpan)` để giới hạn thời gian chờ đồng bộ 
+    (ví dụ 2 giây) như trong ví dụ `SyncToPeersAsync`.
+- Sử dụng IHttpClientFactory:
+  * Không khởi tạo mới `HttpClient` thủ công cho mỗi request để tránh lỗi cạn kiệt 
+    socket (Socket Exhaustion). Sử dụng Dependency Injection và `IHttpClientFactory` 
+    để quản lý vòng đời HTTP connection pool hiệu quả.
+
+2. CÁC CẠM BẪY CỦA TÁC VỤ BẤT ĐỒNG BỘ TRONG CHẾ ĐỘ AP (FIRE-AND-FORGET)
+Trong chế độ AP, lập trình viên thường dùng `_ = Task.Run(...)` để bắn tác vụ sync 
+ra chạy ngầm nhằm phản hồi nhanh cho client. Tuy nhiên, cần lưu ý các điểm sau:
+- Nuốt ngoại lệ (Unhandled Exceptions): 
+  * Nếu tác vụ chạy ngầm gặp lỗi (ví dụ: Peer sập hoàn toàn), ngoại lệ ném ra sẽ 
+    bị nuốt mất và chỉ ghi log nếu bạn bắt lỗi (try-catch) bên trong `Task.Run`. 
+    Luôn bao bọc tác vụ ngầm bằng try-catch để giám sát lỗi đồng bộ.
+- Vòng đời Service (Dependency Injection Lifetimes):
+  * Tránh tiêm (inject) các dịch vụ có vòng đời Scoped (như Entity Framework DBContext) 
+    vào bên trong `Task.Run` chạy ngầm. Khi request chính kết thúc, các Scoped service 
+    sẽ bị giải phóng (disposed), gây lỗi `ObjectDisposedException` trong luồng ngầm.
+  * Giải pháp: Sử dụng `IServiceScopeFactory` để tạo một Scope mới bên trong luồng 
+    chạy ngầm khi cần tương tác với Database hoặc các Scoped service khác.
+
+3. QUẢN LÝ THẤT BẠI VỚI THƯ VIỆN POLLY TRONG .NET
+- Để tăng cường tính ổn định (Resilience) trong các cuộc gọi đồng bộ chéo giữa các 
+  node database giả lập, hãy áp dụng thư viện **Polly** trong .NET để cấu hình:
+  * Retry Policy: Tự động thử lại khi mất gói tin ngắn hạn (Network Glitch).
+  * Circuit Breaker Policy (Cắt mạch): Khi phát hiện đứt mạng kéo dài (Partition), 
+    Circuit Breaker sẽ tự động chặn các cuộc gọi đến peer lỗi và trả lỗi ngay lập tức, 
+    tránh lãng phí tài nguyên CPU và thời gian chờ timeout vô ích.
+
+4. MÔ HÌNH NHẤT QUÁN CUỐI CÙNG (EVENTUAL CONSISTENCY) THỰC TẾ
+- Khi ứng dụng ưu tiên Availability (AP), bạn cần thiết kế cơ chế đối soát dữ liệu 
+  sau khi kết nối mạng được phục hồi (Anti-Entropy):
+  * Outbox Pattern: Thay vì trực tiếp gửi API sync bất đồng bộ không an toàn, ta lưu 
+    tin nhắn sync vào một bảng Database cục bộ (Outbox Table) trong cùng transaction. 
+    Một Background Service của .NET Core sẽ định kỳ quét bảng này và gửi đi. 
+    Điều này đảm bảo tin nhắn đồng bộ không bao giờ bị mất ngay cả khi node bị tắt đột ngột.
+================================================================================

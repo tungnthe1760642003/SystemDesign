@@ -1,0 +1,438 @@
+================================================================================
+KHÁI NIỆM CỐT LÕI & CHỈ SỐ HIỆU NĂNG TRONG SYSTEM DESIGN (.NET VERSION)
+================================================================================
+
+Khám phá mặt trái của việc thiết kế hệ thống lớn qua những bài toán sống còn về 
+khả năng mở rộng, độ trễ và sự nhất quán dữ liệu.
+
+--------------------------------------------------------------------------------
+I. NỘI DUNG BÀI HỌC
+--------------------------------------------------------------------------------
+
+1. LỜI MỞ ĐẦU
+"Website bỗng dưng sập vào giờ cao điểm — em sẽ xử lý thế nào?" — một Senior 
+Engineer đặt câu hỏi khi phỏng vấn. Một Mid-level Developer đáp: "Em sẽ tối ưu 
+lại code, viết lại câu query cho nhanh hơn." Câu trả lời thiếu chiều sâu: nếu 
+luồng truy cập vượt quá băng thông RAM/CPU của một máy, thì dù code hoàn hảo đến 
+đâu, một process đơn lẻ vẫn sụp đổ vì cạn kiệt tài nguyên vật lý — vấn đề nằm ở 
+kiến trúc, không phải ở dòng code.
+
+Bài học triển khai một status service bằng C#/.NET Core đặt sau một Nginx 
+load balancer, chạy bằng Docker Compose:
+- Phần 2.1: thực hành dựng cụm 5 replica và gọi vài endpoint để quan sát cách 
+  hệ thống phân tán tải, đo độ trễ và theo dõi metrics per-node.
+- Phần 2.2: lý thuyết hệ thống hoá các chỉ số sống còn — Scalability/Availability, 
+  Latency/Throughput, Consistency — kèm các edge case điển hình ở quy mô lớn.
+
+--------------------------------------------------------------------------------
+2. CÁC KHÁI NIỆM CỐT LÕI
+Bài tuân theo Thực hành dẫn dắt Lý thuyết. Học viên tự tay dựng cụm máy chủ, 
+quan sát phân phối tải trọng và metrics, rồi quay lại phần lý thuyết để đối chiếu 
+định nghĩa với những kết quả vừa thực nghiệm tại phần 2.1.
+
+2.1. THỰC HÀNH
+
+2.1.1. Chuẩn bị source code và môi trường
+- Mục đích: lấy source code và dựng cụm status service .NET sau Nginx để quan sát 
+  phân tải round-robin và metrics per-node.
+- Source: StarCi-Academy/sd-1-fundamentals-of-system-design-0-core-concepts-and-metrics 
+  trên GitHub; Docker Compose và file hands-on nằm trong "0-netcore/.docker" (hoặc thư mục chứa code .NET).
+
+* Các bước thực hiện:
+# Bước 1: Clone repository về máy local
+git clone https://github.com/StarCi-Academy/sd-1-fundamentals-of-system-design-0-core-concepts-and-metrics.git
+
+# Bước 2: Vào thư mục chứa file compose của bài học
+cd sd-1-fundamentals-of-system-design-0-core-concepts-and-metrics/0-netcore/.docker
+
+
+2.1.2. Kiến trúc / thành phần
+- Nginx: cổng giao tiếp duy nhất (Single Entry Point), điều hướng request xuống 
+  các node theo thuật toán round-robin.
+- Status Service: ứng dụng ASP.NET Core Web API siêu nhẹ với 3 endpoint — health check 
+  (/api/status), mô phỏng tác vụ CPU (/api/heavy), giám sát metrics runtime 
+  (/api/metrics).
+
+* Bảng phân bổ cổng và vai trò:
++----------------+-----------------+-------------------------------------------+
+| Thành phần     | Cổng (Port)     | Vai trò                                   |
++----------------+-----------------+-------------------------------------------+
+| Nginx          | 8080            | Nhận request từ Client và phân phối tải.  |
+| Status Service | 3000 (internal) | API .NET: trạng thái, tính toán, metrics  |
++----------------+-----------------+-------------------------------------------+
+
+Mô hình:
+Client ----[ HTTP :8080 ]----> Nginx LB ----[ round-robin ]----> Status Service x5
+(Hình 1: Client gọi vào Nginx ở cổng 8080; Nginx round-robin phân phối request 
+xuống 5 replica Status Service (.NET Core) trong Docker network.)
+
+
+2.1.3. Giải thích code và bản chất
+Trọng tâm: vì sao mỗi node là một process độc lập với state riêng, và vì sao 
+điều đó cho phép cộng dồn throughput khi scale ngang.
+
+2.1.3.1. servedBy — fingerprint xác minh phân tải
+Trong ASP.NET Core, chúng ta định nghĩa Controller xử lý status. Vì Controller 
+được khởi tạo theo cơ chế Transient (mỗi request một instance mới), ta dùng trường 
+static để lưu bộ đếm request toàn ứng dụng (cục bộ trên máy/container đó).
+
+--------------------------------------------------
+[ApiController]
+[Route("api")]
+public class StatusController : ControllerBase
+{
+    private static int _requestCount = 0;
+    private static readonly DateTime _startTime = DateTime.UtcNow;
+    private readonly ILogger<StatusController> _logger;
+
+    public StatusController(ILogger<StatusController> logger)
+    {
+        _logger = logger;
+    }
+
+    [HttpGet("status")]
+    public IActionResult GetStatus()
+    {
+        Interlocked.Increment(ref _requestCount);
+        string hostname = Environment.MachineName;
+        _logger.LogInformation("Request handled by: {Hostname}", hostname);
+        
+        return Ok(new { 
+            status = "ok", 
+            servedBy = hostname, 
+            timestamp = DateTime.UtcNow.ToString("o") 
+        });
+    }
+}
+--------------------------------------------------
+Environment.MachineName trả về container ID trong Docker — khi scale nhiều replica, 
+mỗi container có hostname khác nhau nên endpoint này biến thành "fingerprint" để 
+xác minh Nginx phân tải round-robin. _requestCount được quản lý bằng Interlocked 
+để thread-safe: mỗi replica giữ bộ đếm riêng, không share giữa các container — 
+minh hoạ chính xác "stateless service" có nghĩa state đang nằm cục bộ ở đâu.
+
+
+2.1.3.2. Tác vụ CPU-bound — chứng minh phân phối công việc nặng
+--------------------------------------------------
+    [HttpGet("heavy")]
+    public IActionResult RunHeavyCalculation([FromQuery] int iterations = 10000000)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        double result = 0;
+        for (int i = 0; i < iterations; i++)
+        {
+            result += Math.Sqrt(i) * Math.Atan(i);
+        }
+        stopwatch.Stop();
+        Interlocked.Increment(ref _requestCount);
+
+        return Ok(new 
+        { 
+            servedBy = Environment.MachineName, 
+            duration = $"{stopwatch.ElapsedMilliseconds}ms", 
+            iterations, 
+            result = "completed" 
+        });
+    }
+--------------------------------------------------
+Vòng lặp Math.Sqrt x Math.Atan block luồng xử lý trong khoảng iterations lần — 
+mô phỏng tác vụ thật (resize ảnh, aggregate dữ liệu). Mục đích: xác minh 
+load balancer phân phối đều công việc nặng, không chỉ health check nhẹ. Nếu một 
+node bị nặng kéo dài thì LB phải điều hướng request mới sang node khác — đó là 
+lý do throughput tổng tăng khi chia tải.
+
+
+2.1.3.3. Metrics per-instance — vì sao production cần aggregate
+--------------------------------------------------
+    [HttpGet("metrics")]
+    public IActionResult GetMetrics()
+    {
+        Interlocked.Increment(ref _requestCount);
+        double uptimeSeconds = Math.Floor((DateTime.UtcNow - _startTime).TotalSeconds);
+        // Lấy dung lượng GC Heap thực tế đang sử dụng (đơn vị MB)
+        double memoryUsageMB = Math.Round((double)GC.GetTotalMemory(false) / 1024 / 1024, 2);
+
+        return Ok(new 
+        { 
+            servedBy = Environment.MachineName, 
+            requestCount = _requestCount, 
+            uptimeSeconds, 
+            memoryUsageMB, 
+            timestamp = DateTime.UtcNow.ToString("o") 
+        });
+    }
+--------------------------------------------------
+GC.GetTotalMemory(false) trả về dung lượng bộ nhớ heap được quản lý bởi .NET GC 
+— chỉ số then chốt để phát hiện memory leak trong ứng dụng C#. Mỗi replica có 
+requestCount + startTime riêng -> đây là per-instance metrics, không phải global counter. 
+Truy vấn /api/metrics qua LB nhiều lần sẽ thấy số khác nhau ứng với từng node — 
+nền tảng để hiểu vì sao production phải aggregate (Prometheus/Grafana) thay vì 
+tin vào endpoint per-instance.
+
+
+2.1.3.4. Chi tiết Cấu hình Nginx & Docker DNS
+----------------------------------------------
+Để hiểu rõ cách Nginx làm cân bằng tải và giao tiếp trong cụm container, chúng ta 
+hãy nghiên cứu kỹ 2 file cấu hình dưới đây:
+
+* FILE: nginx.conf (Cấu hình Nginx Load Balancer)
+--------------------------------------------------
+server {
+    listen 80;
+
+    # Sử dụng Docker DNS resolver nội bộ (IP 127.0.0.11) 
+    # valid=1s bắt DNS cache chỉ lưu trong 1 giây để cập nhật IP của container mới nhanh nhất.
+    resolver 127.0.0.11 valid=1s;
+
+    location / {
+        # Đặt tên service của docker vào biến backend.
+        # Thủ thuật này ÉP Nginx phải truy vấn DNS resolver (127.0.0.11) ở MỖI request,
+        # tránh việc Nginx chỉ resolve DNS 1 lần duy nhất lúc khởi động (caching tĩnh).
+        set $backend "http://status-service:3000";
+        proxy_pass $backend;
+
+        # Chuyển tiếp các HTTP Headers gốc từ Client xuống các api node phía sau.
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+--------------------------------------------------
+
+* FILE: compose.yaml (Cấu hình Docker Compose để chạy cụm)
+--------------------------------------------------
+name: 0-core-concepts-and-metrics-csharp
+
+services:
+  # 1. Nginx container nhận request ở cổng 8080 của máy Host và chuyển vào mạng nội bộ.
+  nginx:
+    image: nginx:alpine
+    container_name: 0-core-concepts-and-metrics-csharp-nginx
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    restart: unless-stopped
+    networks:
+      - 0-core-concepts-and-metrics-csharp-network
+
+  # 2. Status-service container được build trực tiếp từ code C#.
+  status-service:
+    build:
+      context: ../status-service
+    expose:
+      - "3000"
+    restart: unless-stopped
+    networks:
+      - 0-core-concepts-and-metrics-csharp-network
+
+networks:
+  0-core-concepts-and-metrics-csharp-network:
+    name: 0-core-concepts-and-metrics-csharp-network
+--------------------------------------------------
+
+* GIẢI THÍCH VỀ DOCKER DNS (127.0.0.11):
+- Khi các container chạy chung trong một User-defined Bridge Network 
+  (ở đây là `0-core-concepts-and-metrics-csharp-network`), Docker tự động kích 
+  hoạt một DNS server nội bộ tại địa chỉ IP tĩnh mặc định `127.0.0.11`.
+- DNS server này ánh xạ tên service (ví dụ `status-service`) thành danh sách các 
+  IP nội bộ của các container đang chạy thuộc service đó.
+- Nginx gọi lên `status-service:3000` -> Nginx hỏi DNS server `127.0.0.11` để lấy IP.
+- DNS server trả về các IP của các container status-service đang chạy. Nginx tự động 
+  thực hiện luân chuyển request qua các IP này theo cơ chế Round-robin.
+
+
+2.1.4. Chuẩn bị & khởi chạy
+2.1.4.1. Điều kiện cần trước
+- Docker Desktop / Docker Engine + Compose plugin.
+- Windows: dùng Invoke-RestMethod thay cho curl.
+
+2.1.4.2. Khởi động cụm (stack)
+Lệnh chạy:
+docker compose up -d --scale status-service=5
+
+Sau khi khởi chạy thành công, hệ thống sẵn sàng lắng nghe request ở cổng 8080.
+
+
+2.1.5. Kiểm thử
+4 luồng dưới đây kiểm chứng 4 mục tiêu:
+1. LB phân tải round-robin đều (GET /api/status).
+2. Công việc CPU nặng cũng được rải đều (GET /api/heavy).
+3. Metrics được đo độc lập per-node (GET /api/metrics).
+4. Cụm tự failover khi một node chết (docker kill + GET /api/status).
+
+
+2.1.6. Dọn tài nguyên
+docker compose down -v
+
+
+2.1.7. Đọc thêm
+- Latency & Percentiles: vì sao theo dõi độ trễ trung bình là một cái bẫy.
+- Health Check pattern: cơ chế LB phát hiện node lỗi và failover. (Trong .NET, 
+  ta thường dùng thư viện Microsoft.Extensions.Diagnostics.HealthChecks).
+- SLA, SLO & SLI: cách các tập đoàn lớn cam kết và đo lường độ tin cậy.
+
+
+2.2. LÝ THUYẾT
+
+2.2.1. Bản chất
+Bản chất của thiết kế hệ thống ở cấp nền tảng là đo lường và đánh đổi: một hệ 
+phân tán không được đánh giá bằng "chạy được hay không" mà bằng một nhóm chỉ số 
+trực giao, và điều cốt lõi là chúng không phải các núm độc lập — kéo cái này 
+thường ảnh hưởng cái kia. Bốn chỉ số nền tảng dưới đây là khung để trả lời 
+"hệ thống tốt tới đâu", và mọi quyết định kiến trúc là chọn đánh đổi giữa chúng.
+
+- Sức chứa và độ bền (Scalability + Availability): Scalability là năng lực tăng 
+  trưởng khi thêm tài nguyên; Availability là tỉ lệ thời gian hệ thống thực sự 
+  phục vụ. Điểm sâu: một hành động — `--scale status-service=5` đặt nhiều node 
+  sau Load Balancer — phục vụ cả hai cùng lúc: tăng năng lực (scale-out ngang) 
+  VÀ khử điểm chết duy nhất (SPOF — Single Point of Failure). Đó là lý do 
+  redundancy là nền của cả hai chỉ số.
+- Tốc độ và khối lượng (Latency + Throughput): Latency là thời gian một request 
+  đi trọn (đo theo phân vị P95/P99, không phải trung bình); Throughput là số 
+  request xử lý mỗi giây (RPS). Hai cái khác nhau và đánh đổi nhau: gộp request 
+  theo batch làm throughput tăng nhưng latency từng request tăng; ngược lại chia 
+  nhỏ tải qua nhiều node làm tổng throughput tăng gấp bội mà vẫn giữ latency thấp. 
+  Tối ưu cái nào là quyết định theo bài toán.
+- Tính đúng (Consistency): Yêu cầu mọi node trả về dữ liệu giống nhau. Bài dùng 
+  service stateless nên né được; nhưng ngay khi có state chia sẻ (database nhiều 
+  bản sao), consistency lại đánh đổi với availability — đây chính là hạt nhân 
+  của CAP theorem.
+
+(Gộp lại: bản chất không phải "làm hệ thống nhanh/khoẻ" mà là biết mình đang tối 
+ưu chỉ số nào và hi sinh chỉ số nào — vì không thể đẩy đồng thời tất cả lên đỉnh. 
+Mọi pattern về sau (cache, replica, queue, sharding) đều là cách dịch chuyển 
+trên các trục đánh đổi này.)
+
+
+2.2.2. Các trường hợp biên (edge cases) cần lưu ý
+- Sập toàn hệ thống do nút thắt cổ chai (Bottleneck): máy chủ nghẽn tài nguyên do 
+  RAM/CPU quá tải, dẫn đến timeout hàng loạt. Giải pháp: dựng cụm Load Balancer 
+  như đã thực hành, kết hợp auto-scaling để chia bớt luồng truy cập.
+- Thước đo Average Latency bị sai lệch: chỉ nhìn thời gian trung bình khiến ta 
+  bỏ lỡ một nhóm nhỏ người dùng bị độ trễ cực cao. Giải pháp: luôn đo và giám sát 
+  latency theo P95, P99.
+- Health check quá nhạy gây flapping (loại oan node khoẻ): ngưỡng health check 
+  đặt quá ngặt khiến một node chỉ chậm tạm thời (GC, burst tải) bị đánh dấu chết 
+  rồi lại sống liên tục, làm pool co giãn hỗn loạn và dồn tải lệch sang số node 
+  còn lại. Giải pháp: đặt ngưỡng fail/recover hợp lý kèm thời gian chờ (interval 
+  + unhealthy/healthy threshold), tránh phản ứng tức thời với một lần ping lỗi.
+
+--------------------------------------------------------------------------------
+3. TỔNG KẾT & CÁC CÂU HỎI PHỎNG VẤN THƯỜNG GẶP
+--------------------------------------------------------------------------------
+
+- Câu hỏi 1: Bạn hiểu thế nào về Single Point of Failure (SPOF)?
+  Trả lời: SPOF là một điểm trong kiến trúc mà nếu nó chết, toàn bộ hệ thống 
+  ngừng hoạt động. Cách khử SPOF là thêm máy dự phòng (Redundancy) và dùng 
+  Load Balancer điều hướng tải sang các node khoẻ mạnh.
+
+- Câu hỏi 2: Giữa Latency và Throughput, chỉ số nào quan trọng hơn?
+  Trả lời: Tuỳ bài toán. Game real-time thì latency sống còn; data pipeline 
+  xử lý big data thì throughput ưu tiên. Nhưng nếu throughput cạn kiệt (máy 
+  chủ nghẽn), latency lập tức tăng vọt dẫn đến timeout.
+
+- Câu hỏi 3: Tại sao P99 quan trọng hơn Average Latency?
+  Trả lời: Độ trễ trung bình che giấu các "đỉnh" trễ đáng sợ. P99 cho biết 1% 
+  người dùng chậm nhất đang gặp gì; trong hệ thống hàng triệu người, 1% là 
+  hàng vạn khách hàng có trải nghiệm tệ.
+
+- Câu hỏi 4: Load Balancer phát hiện và xử lý node lỗi như thế nào?
+  Trả lời: LB dùng health check (ping HTTP/TCP định kỳ) để phát hiện node không 
+  phản hồi. Khi lỗi vượt ngưỡng, LB loại node khỏi pool và chuyển traffic sang 
+  node khoẻ; node phục hồi sẽ được thêm lại tự động.
+
+- Câu hỏi 5: Sự khác biệt giữa service Stateless và Stateful trong bối cảnh 
+  mở rộng là gì?
+  Trả lời: Stateless không lưu state phiên cục bộ — bất kỳ node nào cũng xử lý 
+  được bất kỳ request nào. Stateful giữ dữ liệu trong bộ nhớ, khiến cân bằng 
+  tải khó. Để scale ngang, service phải stateless, đẩy state ra Redis/database.
+
+- Câu hỏi 6: Bạn thiết kế hệ thống thế nào để chịu traffic tăng 10 lần đột ngột?
+  Trả lời: Dùng nhóm auto-scaling sau Load Balancer; pre-warm capacity nếu sự 
+  kiện dự đoán được; thêm CDN cho nội dung tĩnh và rate limiting bảo vệ service 
+  cốt lõi; đẩy tác vụ phụ vào message queue để hấp thụ burst.
+
+- Câu hỏi 7: Graceful Degradation là gì và khi nào áp dụng?
+  Trả lời: Graceful Degradation là chủ động tắt tính năng phụ (gợi ý sản phẩm, 
+  analytics) khi tải cực cao, dồn tài nguyên cho luồng cốt lõi (thanh toán, 
+  checkout) — ngăn sập toàn hệ thống trong các đợt traffic đột biến.
+
+
+================================================================================
+II. TỔNG KẾT NHỮNG KIẾN THỨC CẦN NẮM VỮNG (.NET CHUYÊN SÂU)
+================================================================================
+
+Sau khi tìm hiểu chuyên sâu bài học này, bạn cần nắm vững và làm chủ các nhóm 
+kiến thức trọng tâm sau:
+
+1. TƯ DUY ĐÁNH ĐỔI TRONG THIẾT KẾ HỆ THỐNG (TRADE-OFFS)
+- Tư duy Kiến trúc thay vì dòng code: Nhận diện được khi nào vấn đề nằm ở giới 
+  hạn tài nguyên vật lý (CPU, RAM, Băng thông mạng) của máy chủ vật lý chứ không 
+  nằm ở thuật toán hay tối ưu code.
+- Nguyên lý Đánh đổi: Không có hệ thống hoàn hảo tăng được tất cả chỉ số đồng thời. 
+  Bạn phải biết rõ mình đang ưu tiên chỉ số nào và hy sinh chỉ số nào (Ví dụ: 
+  Đánh đổi tính nhất quán dữ liệu lấy tính sẵn sàng trong CAP, hoặc đánh đổi 
+  độ trễ của từng request để nâng cao tổng sản lượng thông qua Batching).
+
+2. Ý NGHĨA THỰC TẾ CỦA 5 CHỈ SỐ HIỆU NĂNG TRONG .NET
+- Scalability (Khả năng mở rộng):
+  * Phân biệt rõ Scale dọc (Vertical Scaling - Up/Down) và Scale ngang 
+    (Horizontal Scaling - Out/In).
+  * Hiểu được tại sao Stateless là điều kiện bắt buộc để có thể scale ngang 
+    vô hạn ở tầng ứng dụng.
+- Availability (Độ sẵn sàng):
+  * Hiểu cách tính toán độ sẵn sàng theo phần trăm thời gian hoạt động (Ví dụ: 
+    3 số 9 tức là 99.9% uptime, tương đương hệ thống chỉ được phép sập tối đa 
+    ~8.76 giờ/năm).
+  * Nắm vững nguyên lý Dự phòng (Redundancy) để triệt tiêu các Điểm chết đơn lẻ 
+    (SPOF - Single Point of Failure).
+- Latency (Độ trễ):
+  * Hiểu sâu sắc lý do Average Latency (Độ trễ trung bình) là một cái bẫy toán học 
+    che giấu các đỉnh trễ nghiêm trọng.
+  * Phải biết cách đọc và ứng dụng chỉ số phân vị P95, P99, P99.9 để đánh giá đúng 
+    trải nghiệm thực tế của nhóm khách hàng chịu độ trễ lớn nhất.
+- Throughput (Sản lượng/Băng thông):
+  * Đo bằng số lượng công việc hoàn thành trong một đơn vị thời gian (RPS - Requests 
+    Per Second hoặc QPS - Queries Per Second).
+  * Hiểu mối quan hệ tương hỗ: Khi Throughput đạt tới giới hạn chịu tải của phần 
+    cứng, Latency của hệ thống sẽ tăng vọt theo cấp số nhân (hàng đợi bị tắc nghẽn).
+- Consistency (Tính nhất quán):
+  * Nắm được khái niệm đồng bộ dữ liệu giữa các node. Hiểu sơ bộ rằng khi dữ liệu 
+    phân tán ở nhiều nơi, việc đảm bảo tất cả các node đều cập nhật dữ liệu mới 
+    nhất tức thì sẽ tạo ra xung đột với tính sẵn sàng (Availability).
+
+3. BẢN CHẤT CƠ CHẾ VẬN HÀNH TRONG KIẾN TRÚC THỰC TẾ (.NET)
+- Cơ chế Load Balancing: Nắm vững vai trò cổng vào duy nhất của Nginx/Load Balancer 
+  và cách thuật toán Round-Robin phân phối tuần tự các kết nối HTTP xuống các node 
+  ứng dụng.
+- Cơ chế Cô lập Trạng thái (Stateless Service):
+  * Hiểu tại sao việc lưu dữ liệu trạng thái (như session, request count, bộ nhớ 
+    đệm tạm thời) vào RAM nội bộ của từng node ứng dụng sẽ cản trở việc scale-out.
+  * Biết cách thiết kế hệ thống không lưu trạng thái (Stateless), đẩy toàn bộ dữ 
+    liệu động ra các hệ thống lưu trữ dùng chung như Redis Cluster hoặc Cơ sở 
+    dữ liệu tập trung.
+- Cơ chế Health Check & Phòng tránh Flapping:
+  * Biết cách Load Balancer giám sát các node qua các nhịp ping (Heartbeat) định kỳ.
+  * Trong .NET, sử dụng gói Microsoft.Extensions.Diagnostics.HealthChecks để cung 
+    cấp endpoint check sức khỏe chuẩn hóa.
+  * Nắm vững kỹ thuật cấu hình ngưỡng nháy (healthy/unhealthy threshold, timeout, 
+    interval) để tránh hiện tượng Flapping - hệ thống tự loại bỏ và thêm lại liên 
+    tục các node chỉ bị chậm tạm thời, gây sụt giảm hiệu năng dây chuyền.
+- Tư duy Quan sát và Giám sát tập trung (Observability):
+  * Hiểu rõ vì sao per-node metrics (số liệu đo đạc cục bộ trên từng máy, chẳng hạn như 
+    GC.GetTotalMemory) không phản ánh đúng hiệu năng tổng thể.
+  * Hiểu được nhu cầu bắt buộc phải gom dữ liệu (Aggregate) từ nhiều nguồn về một 
+    nơi bằng các hệ thống giám sát Prometheus và trực quan hóa bằng Grafana trên 
+    Production.
+
+4. CHIẾN LƯỢC PHỤC HỒI VÀ CHỊU TẢI (RESILIENCE STRATEGIES)
+- Graceful Degradation (Suy giảm chất lượng có kiểm soát): Biết cách thiết kế 
+  hệ thống có khả năng ngắt bớt các tính năng không quan trọng (Non-critical 
+  features) để ưu tiên tài nguyên cho luồng nghiệp vụ sống còn khi có traffic 
+  tăng đột biến.
+- Ứng phó traffic tăng 10 lần:
+  * Nắm được các bước kết hợp giữa: Auto-scaling (co giãn tự động), CDN (giảm tải 
+    tĩnh), Message Queue (làm mịn các đỉnh traffic đột ngột bằng cách xử lý bất 
+    đồng bộ), và Rate Limiting (ngăn chặn overload).
+================================================================================

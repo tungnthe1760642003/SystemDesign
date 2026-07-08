@@ -1,0 +1,387 @@
+================================================================================
+CHIẾN LƯỢC MỞ RỘNG HỆ THỐNG TRONG SYSTEM DESIGN (.NET VERSION)
+================================================================================
+
+Đập tan giới hạn vật lý của máy chủ đơn lẻ bằng tư duy Horizontal Scaling - 
+con đường duy nhất để hệ thống của bạn "sống sót" trước hàng triệu người dùng.
+
+--------------------------------------------------------------------------------
+I. NỘI DUNG BÀI HỌC
+--------------------------------------------------------------------------------
+
+1. LỜI MỞ ĐẦU
+"Hệ thống đang chạy ổn định bỗng dưng chậm lại khi traffic tăng gấp 10 lần vào 
+giờ cao điểm — em sẽ xử lý thế nào?" — một Senior Engineer đặt câu hỏi khi phỏng 
+vấn. Một Mid-level Developer đáp: "Em sẽ nâng cấp con server đó lên bản mạnh nhất, 
+đắp thêm thật nhiều RAM và CPU." Câu trả lời thiếu chiều sâu: đắp tiền mua phần 
+cứng (vertical scaling) chỉ là giải pháp tạm thời — mọi máy đều có trần vật lý, 
+và dù mạnh đến đâu thì một máy duy nhất vẫn là SPOF (Single Point of Failure - 
+điểm chết duy nhất), chết là cả hệ thống chết theo. Vấn đề thực sự nằm ở kiến trúc: 
+chỉ khi rải tải qua nhiều máy (horizontal scaling) hệ thống mới sống sót trước hàng 
+triệu người dùng.
+
+Bài học triển khai một scaling service bằng C#/.NET Core đặt sau một Nginx 
+load balancer, chạy bằng Docker Compose:
+- Phần 2.1: thực hành siết giới hạn cpus/memory lên container rồi quan sát tác 
+  động của nâng cấp dọc, sau đó --scale lên N replica để quan sát tải được rải 
+  đều ra sao.
+- Phần 2.2: lý thuyết đào sâu cơ chế vì sao horizontal là con đường sống sót còn 
+  vertical là ngõ cụt — kèm các edge case điển hình ở quy mô lớn.
+
+--------------------------------------------------------------------------------
+2. CÁC KHÁI NIỆM CỐT LÕI
+Bài tuân theo Thực hành dẫn dắt Lý thuyết. Học viên tự tay nâng cấp tài nguyên 
+một máy, rồi nhân bản nhiều container song song và quan sát phân phối tải, sau đó 
+quay lại phần lý thuyết để đối chiếu định nghĩa với những kết quả thực nghiệm.
+
+2.1. THỰC HÀNH
+
+2.1.1. Chuẩn bị source code và môi trường
+- Mục đích: lấy source code và dựng scaling service .NET sau Nginx để quan sát 
+  tác động của vertical vs horizontal scaling.
+- Source: StarCi-Academy/sd-1-fundamentals-of-system-design-1-scaling-strategies 
+  trên GitHub; Docker Compose và file hands-on nằm trong thư mục .docker tại root repo.
+
+* Các bước thực hiện:
+# Bước 1: Clone repository về máy local
+git clone https://github.com/StarCi-Academy/sd-1-fundamentals-of-system-design-1-scaling-strategies.git
+
+# Bước 2: Vào thư mục chứa file compose của bài học
+cd sd-1-fundamentals-of-system-design-1-scaling-strategies
+
+
+2.1.2. Kiến trúc / thành phần
+- Nginx: cổng giao tiếp duy nhất (Single Entry Point), điều phối request xuống các 
+  replica theo thuật toán round-robin khi hệ thống được mở rộng ngang.
+- Scaling Service: ứng dụng ASP.NET Core Web API siêu nhẹ với endpoint xử lý 
+  phép toán nặng (/api/heavy) và endpoint fingerprint (/api/status) — chịu 
+  ràng buộc cpus/memory để quan sát ảnh hưởng của giới hạn tài nguyên.
+
+* Bảng phân bổ cổng và vai trò:
++----------------+-----------------+-------------------------------------------+
+| Thành phần     | Cổng (Port)     | Vai trò                                   |
++----------------+-----------------+-------------------------------------------+
+| Nginx          | 8081            | Nhận request từ User và phân phối tải.    |
+| Scaling Service| 3000 (internal) | API .NET Core chịu ràng buộc cpus/memory. |
++----------------+-----------------+-------------------------------------------+
+
+Mô hình:
+User ----[ HTTP :8081 ]----> Nginx LB ----[ round-robin ]----> Scaling Service xN
+                                                              (Bị siết cpus/memory)
+(Hình 1: User gọi Nginx ở cổng 8081; Nginx round-robin phân phối request xuống N 
+replica Scaling Service — mỗi replica chịu ràng buộc cpus/memory để minh hoạ tác 
+động của vertical vs horizontal scale.)
+
+
+2.1.3. Giải thích code và bản chất
+Trọng tâm: vì sao siết CPU một process chỉ đẩy được trần lên một mức, còn nhân 
+bản nhiều process stateless mới cộng dồn được throughput vô hạn.
+
+2.1.3.1. Tác vụ CPU-bound — thước đo tác động của scaling
+Trong ứng dụng .NET Core, ta tách logic xử lý ra một class `TaskService` và gọi 
+nó từ API Controller.
+
+--------------------------------------------------
+// TaskService.cs
+public class TaskService
+{
+    private readonly ILogger<TaskService> _logger;
+
+    public TaskService(ILogger<TaskService> logger)
+    {
+        _logger = logger;
+    }
+
+    public object RunHeavyCalculation(int iterations)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        double result = 0;
+        for (int i = 0; i < iterations; i++)
+        {
+            result += Math.Sqrt(i) * Math.Atan(i);
+        }
+        stopwatch.Stop();
+        string hostname = Environment.MachineName;
+        _logger.LogInformation("[{Hostname}] Heavy task completed in {Duration}ms", hostname, stopwatch.ElapsedMilliseconds);
+        
+        return new 
+        { 
+            servedBy = hostname, 
+            duration = $"{stopwatch.ElapsedMilliseconds}ms", 
+            iterations, 
+            result = "completed" 
+        };
+    }
+}
+--------------------------------------------------
+Vòng lặp Math.Sqrt x Math.Atan cố tình ngốn tài nguyên CPU trong iterations lần 
+— mô phỏng tác vụ thực tế (resize ảnh, mã hóa dữ liệu). duration là thước đo: khi 
+ta nới rộng tài nguyên docker-compose từ `cpus: 0.5` lên `cpus: 2.0`, cùng một 
+lượng loop tính toán sẽ chạy nhanh hơn đáng kể. Đây chính là minh chứng cho 
+Vertical Scaling (mở rộng dọc) tác động trực tiếp lên tốc độ xử lý của một luồng.
+
+
+2.1.3.2. servedBy — fingerprint chứng minh phân tải ngang
+--------------------------------------------------
+// TaskController.cs
+[ApiController]
+[Route("api")]
+public class TaskController : ControllerBase
+{
+    private readonly TaskService _taskService;
+
+    public TaskController(TaskService taskService)
+    {
+        _taskService = taskService;
+    }
+
+    [HttpGet("status")]
+    public IActionResult GetStatus()
+    {
+        return Ok(new 
+        { 
+            status = "ok", 
+            servedBy = Environment.MachineName, 
+            timestamp = DateTime.UtcNow.ToString("o") 
+        });
+    }
+}
+--------------------------------------------------
+Environment.MachineName trả về container ID trong Docker — khi scale nhiều replica, 
+mỗi container có hostname khác nhau nên /api/status biến thành "fingerprint" để 
+xác minh Nginx phân tải round-robin. Gọi endpoint này qua Nginx nhiều lần đủ thấy 
+request được rải đều qua các replica (horizontal scaling hoạt động). 
+
+*Điều kiện quan trọng:* Service hoàn toàn không lưu trữ trạng thái phiên của 
+người dùng (Stateless) -> bất kỳ node nào cũng xử lý được bất kỳ request nào. 
+Chính sự stateless này làm cho việc nhân bản ngang trở nên khả thi và hợp lệ.
+
+
+2.1.3.3. Chi tiết Cấu hình Nginx & Docker Compose (Giới hạn tài nguyên)
+----------------------------------------------------------------------
+Để demo sự khác biệt giữa nâng cấp dọc (Vertical Scale) và mở rộng ngang (Horizontal Scale) 
+dưới tác động của tài nguyên giới hạn, chúng ta hãy xem cấu hình chi tiết:
+
+* FILE: nginx.conf (Lắng nghe cổng 80 inside, phân tải tới "scaling-service")
+-----------------------------------------------------------------------------
+server {
+    listen 80;
+
+    # Sử dụng Docker DNS Resolver
+    resolver 127.0.0.11 valid=1s;
+
+    location / {
+        # Định hướng traffic tới service "scaling-service" ở cổng 3000
+        set $backend "http://scaling-service:3000";
+        proxy_pass $backend;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+-----------------------------------------------------------------------------
+
+* FILE: compose.yaml (Ràng buộc CPU & Memory cho từng replica)
+-----------------------------------------------------------------------------
+name: scaling-strategies-csharp
+
+services:
+  nginx:
+    image: nginx:alpine
+    container_name: scaling-strategies-csharp-nginx
+    ports:
+      # Map cổng 8081 bên ngoài máy Host vào cổng 80 bên trong container Nginx
+      - "8081:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    restart: unless-stopped
+    networks:
+      - scaling-strategies-csharp-network
+
+  scaling-service:
+    build:
+      context: ../scaling-service
+    expose:
+      - "3000"
+    restart: unless-stopped
+    deploy:
+      replicas: 1 # Mặc định bắt đầu với 1 container duy nhất
+      resources:
+        limits:
+          # Giới hạn CPU tối đa: 0.5 (tương đương nửa Core CPU)
+          cpus: "0.5"
+          # Giới hạn RAM tối đa: 256 MegaBytes
+          memory: 256M
+    networks:
+      - scaling-strategies-csharp-network
+
+networks:
+  scaling-strategies-csharp-network:
+    name: scaling-strategies-csharp-network
+-----------------------------------------------------------------------------
+
+* GIẢI THÍCH CHI TIẾT VỀ CƠ CHẾ GIỚI HẠN TÀI NGUYÊN (RESOURCE LIMITS):
+- `cpus: "0.5"`: Docker sử dụng cơ chế CGroups của nhân Linux để giới hạn thời gian 
+  sử dụng CPU của container. Container này chỉ được phép tiêu thụ tối đa 50% sức mạnh 
+  tính toán của một Core đơn lẻ. Do đó, các tác vụ tính toán nặng (`Math.Sqrt`) 
+  trong C# sẽ bị nghẽn và chạy rất chậm.
+- `memory: 256M`: Giới hạn dung lượng bộ nhớ. Đối với .NET Core, Garbage Collector 
+  (GC) sẽ tự động tối ưu hóa việc dọn rác để cố gắng giữ RAM trong khoảng 256MB. 
+  Nếu ứng dụng .NET vượt quá ngưỡng này (ví dụ do memory leak hoặc cache quá nhiều), 
+  Docker Daemon sẽ tự động hủy tiến trình đó ngay lập tức (lỗi Out Of Memory - OOM Kill).
+
+
+2.1.4. Chuẩn bị & khởi chạy
+2.1.4.1. Điều kiện cần trước
+- Docker Desktop / Docker Engine + Compose plugin.
+- Windows: dùng Invoke-RestMethod thay cho curl.
+
+2.1.4.2. Khởi động cụm (stack)
+Lệnh chạy build và start 1 replica với tài nguyên hạn chế (cpus: 0.5):
+docker compose up -d --build
+
+Hệ thống sẽ sẵn sàng nhận tác vụ ở cổng 8081.
+
+
+2.1.5. Kiểm thử
+4 luồng thực nghiệm:
+- Luồng 1 - vertical-scaling: Thay đổi file compose để nâng tài nguyên (ví dụ 
+  lên cpus: 2.0). Quan sát thời gian xử lý /api/heavy giảm xuống rõ rệt. Tuy nhiên, 
+  việc này đòi hỏi khởi động lại container, gây ra Downtime tạm thời.
+- Luồng 2 - horizontal-scaling: Chạy lệnh scale (docker compose up -d --scale scaling-service=5). 
+  Hệ thống chạy thêm node mới tức thì mà không gây gián đoạn (Zero Downtime).
+- Luồng 3 - load-distribution: Dùng script hoặc gọi liên tiếp /api/heavy để thấy 
+  các container khác nhau lần lượt xử lý các phép toán nặng thông qua Load Balancer.
+- Luồng 4 - fault-tolerance: Tắt thử 1 node (docker kill <container_id>). Nginx 
+  sẽ nhận biết node lỗi và tự chuyển hướng request sang các node còn lại. Hệ 
+  thống không bị sập hoàn toàn (khử SPOF thành công).
+
+
+2.1.6. Dọn tài nguyên
+docker compose down -v
+
+
+2.1.7. Đọc thêm
+- Kiến trúc Stateless: để Scale Out, ứng dụng không được giữ session trong RAM 
+  một node cố định mà phải đẩy state ra dịch vụ ngoài như Redis.
+- Auto-scaling (HPA): Tự động tăng số lượng Pod khi CPU vượt ngưỡng.
+- Load Balancing Algorithms: Các thuật toán phân tải khác (Least Connections, IP Hash).
+
+
+2.2. LÝ THUYẾT
+
+2.2.1. Bản chất
+Bản chất của mở rộng hệ thống là chọn thêm sức cho một máy hay thêm nhiều máy — 
+và đây không phải hai lựa chọn ngang hàng mà là một con đường tiến hoá bắt buộc.
+
+- Vertical scaling (nâng RAM/CPU/disk của máy hiện tại) hấp dẫn vì đơn giản: 
+  không cần sửa code, không sợ lệch trạng thái dữ liệu. Nhưng nó chạm hai bức tường 
+  vật lý: trần giới hạn phần cứng và điểm chết duy nhất SPOF (máy sập là cả hệ 
+  thống sập). Nâng cấp dọc chỉ là biện pháp mua thêm thời gian tạm thời.
+- Horizontal scaling (nhân bản nhiều máy phổ thông sau Load Balancer) vượt qua 
+  hai giới hạn trên nhưng đổi lại cấu trúc phần mềm phức tạp hơn.
+
+Các khía cạnh cốt lõi của Horizontal Scaling:
+- Trần năng lực (cơ chế cộng dồn): Mỗi node mới được thêm vào sẽ cộng trực tiếp 
+  sức mạnh xử lý của nó vào hệ thống. N node cho phép chịu tải gấp ~N lần một node.
+- Khử SPOF (cơ chế redundancy): Khi một node chết, N-1 node còn lại vẫn phục vụ. 
+  Load Balancer tự động loại bỏ node lỗi nhờ cơ chế health check.
+- Điều kiện stateless (cơ chế bắt buộc): Nhân bản ngang chỉ hoạt động hiệu quả 
+  khi ứng dụng stateless (không lưu trạng thái phiên làm việc trong RAM nội bộ).
+
+
+2.2.2. Các trường hợp biên (edge cases) cần lưu ý
+- Gián đoạn kết nối khi Scale Up: Đổi tài nguyên phần cứng trực tiếp yêu cầu phải 
+  tắt máy/khởi động lại service, gây ngắt quãng kết nối của người dùng (Downtime).
+- Mất dữ liệu phiên (Session Loss) khi Scale Out: Nếu user đăng nhập ở node A, 
+  nhưng request tiếp theo bị Load Balancer đẩy sang node B (do round-robin), user 
+  sẽ bị đăng xuất vì node B không giữ thông tin session trong RAM của nó.
+- Lệch tải round-robin khi tác vụ bất đồng đều: Nếu Nginx dùng round-robin đẩy 
+  request tuần tự, nhưng một node đang bị nghẽn (do CPU xử lý tác vụ quá nặng), 
+  Nginx vẫn tiếp tục đẩy request mới vào node đó, gây sập cục bộ (Hot Node).
+
+--------------------------------------------------------------------------------
+3. TỔNG KẾT & CÁC CÂU HỎI PHỎNG VẤN THƯỜNG GẶP
+--------------------------------------------------------------------------------
+
+- Câu hỏi 1: Khi nào bạn quyết định dùng Vertical Scaling thay vì Horizontal Scaling?
+  Trả lời: Dùng Vertical ở giai đoạn đầu, lượng user ít, cần phát triển nhanh 
+  và giữ kiến trúc đơn giản để tối ưu chi phí. Khi lượng user lớn hoặc yêu cầu 
+  tính sẵn sàng cao, bắt buộc phải dùng Horizontal Scaling.
+
+- Câu hỏi 2: Nhược điểm lớn nhất của Horizontal Scaling là gì?
+  Trả lời: Hệ thống phức tạp hơn, yêu cầu phải thiết kế Stateless, bắt buộc 
+  phải có Load Balancer và gặp thách thức lớn trong việc duy trì tính nhất quán 
+  dữ liệu giữa nhiều node database.
+
+- Câu hỏi 3: Làm thế nào để ứng dụng Horizontal Scaling giữ được trải nghiệm 
+  đăng nhập của user?
+  Trả lời: Ứng dụng phải stateless. Session của user không lưu trong RAM của 
+  ứng dụng nữa mà được lưu tập trung ở một bộ nhớ đệm in-memory dùng chung như Redis.
+
+- Câu hỏi 4: Load Balancer có thành SPOF không, và khắc phục thế nào?
+  Trả lời: Có, nếu chỉ chạy 1 LB. Khắc phục bằng cách chạy cặp LB Active-Passive 
+  (hoặc Active-Active) cấu hình Keepalived/VRRP chia sẻ VIP (Virtual IP), hoặc dùng 
+  các dịch vụ Load Balancer đám mây (Cloud ELB) đã hỗ trợ sẵn High Availability.
+
+- Câu hỏi 5: Sticky session là gì, vì sao nó phá vỡ Horizontal Scaling?
+  Trả lời: Sticky session cố định mọi request từ một user về một node ứng dụng duy nhất. 
+  Nó phá vỡ Horizontal Scaling vì phân phối tải bị lệch (không còn cân bằng), và 
+  khi node đó chết, người dùng ghim trên đó vẫn bị mất session.
+
+- Câu hỏi 6: Khi nào throughput KHÔNG còn tăng tuyến tính theo số replica?
+  Trả lời: Khi xuất hiện nút thắt cổ chai dùng chung (Shared Bottleneck) như cơ 
+  sở dữ liệu duy nhất bị quá tải kết nối, hoặc xung đột ghi dữ liệu (Lock tranh chấp). 
+  Thêm máy chủ ứng dụng lúc này không giúp hệ thống nhanh hơn.
+
+
+================================================================================
+II. TỔNG KẾT NHỮNG KIẾN THỨC CẦN NẮM VỮNG (.NET CHUYÊN SÂU)
+================================================================================
+
+Sau bài học này, bạn cần nắm vững các kiến thức cốt lõi và chi tiết sau:
+
+1. BẢN CHẤT CỦA HAI PHƯƠNG THỨC MỞ RỘNG
+- Vertical Scaling (Mở rộng dọc - Scale Up):
+  * Ưu điểm: Đơn giản, giữ nguyên code, không gặp vấn đề chia sẻ trạng thái.
+  * Nhược điểm: Giới hạn phần cứng vật lý cực kỳ rõ ràng; gây gián đoạn hệ thống 
+    (Downtime) khi nâng cấp; chi phí tăng lũy thừa theo cấu hình; vẫn tồn tại SPOF.
+- Horizontal Scaling (Mở rộng ngang - Scale Out):
+  * Ưu điểm: Khả năng mở rộng không giới hạn lý thuyết; tăng khả năng chịu lỗi 
+    (Fault Tolerance) và tính sẵn sàng cao (High Availability); chi phí tuyến tính.
+  * Nhược điểm: Kiến trúc phức tạp, bắt buộc quản trị trạng thái tập trung.
+
+2. ĐIỀU KIỆN TIÊN QUYẾT: STATELESSNESS (TÍNH PHI TRẠNG THÁI)
+- Một ứng dụng .NET Core muốn mở rộng ngang bắt buộc phải Stateless:
+  * Không sử dụng Session mặc định trong bộ nhớ RAM (`HttpContext.Session` lưu 
+    cục bộ).
+  * Không lưu file upload trên ổ đĩa cục bộ của container (phải đẩy lên S3/Cloud Storage).
+  * Tránh dùng các biến static để lưu dữ liệu dùng chung cho người dùng (vì dữ liệu 
+    này không tự đồng bộ sang các container replica khác).
+  * Cách giải quyết: Sử dụng bộ lưu trữ phân tán (Distributed Cache như Redis) để 
+    lưu trữ trạng thái đăng nhập, Session State.
+
+3. VẬN HÀNH LOAD BALANCING HIỆU QUẢ TRONG .NET
+- Thuật toán phân tải:
+  * Round-Robin: Phân phối tuần tự (phù hợp khi các tác vụ có độ nặng tương đương).
+  * Least Connections: LB đẩy request tới node đang có ít kết nối nhất (cực kỳ hữu 
+    ích trong ASP.NET Core khi có những tác vụ CPU-bound nghẽn luồng kéo dài).
+  * IP Hash (Sticky Session): Ghim client vào node dựa trên IP. Cần tránh dùng 
+    sticky session để đảm bảo khả năng chịu lỗi tối ưu.
+- Khử SPOF ở tầng Load Balancer: Hiểu cách thức hoạt động của Virtual IP (VIP) và 
+  các phần mềm Keepalived để đảm bảo hệ thống có cổng vào dự phòng.
+
+4. HIỆN TƯỢNG HOT NODE & CÁCH GIẢI QUYẾT TRONG .NET CORE
+- Khi mở rộng ngang, một node ứng dụng .NET có thể trở thành "Hot Node" (quá tải 
+  trong khi các node khác rảnh rỗi) do:
+  * Thuật toán phân tải không tối ưu khi xử lý tác vụ CPU-bound nặng.
+  * Tranh chấp tài nguyên hoặc khóa (Locking) ở tầng DB.
+- Cách xử lý:
+  * Cấu hình Nginx/Load Balancer chuyển sang thuật toán `least_conn`.
+  * Thiết kế tác vụ bất đồng bộ (Asynchronous programming - `async/await` trong C#) 
+    để giải phóng thread của Web Server (Kestrel) không bị block khi đợi I/O.
+  * Đẩy các công việc nặng về CPU ra khỏi luồng xử lý Web chính bằng cách sử dụng 
+    Message Queue (RabbitMQ, Kafka) kết hợp các Worker Service (.NET BackgroundService) 
+    để xử lý bất đồng bộ ở phía sau.
+================================================================================

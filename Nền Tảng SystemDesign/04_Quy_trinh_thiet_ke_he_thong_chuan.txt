@@ -1,0 +1,409 @@
+================================================================================
+QUY TRÌNH THIẾT KẾ HỆ THỐNG CHUẨN TRONG SYSTEM DESIGN (.NET VERSION)
+================================================================================
+
+Làm chủ bộ khung tư duy 4 bước của một Senior Architect: từ làm rõ yêu cầu, ước 
+lượng quy mô đến phác thảo kiến trúc và xử lý nơi xử lý lỗi tập trung.
+
+--------------------------------------------------------------------------------
+I. NỘI DUNG BÀI HỌC
+--------------------------------------------------------------------------------
+
+1. LỜI MỞ ĐẦU
+"Thiết kế cho thầy một hệ thống giống Facebook hay Twitter — em sẽ bắt đầu từ đâu?" 
+— một Senior Engineer đặt câu hỏi khi phỏng vấn. Một Mid-level Developer đáp ngay: 
+"Em sẽ dùng Kafka, Redis và Microservices." Câu trả lời đúng về công cụ nhưng thiếu 
+chiều sâu: không có một con số tải nào được nêu ra, không ranh giới hệ thống, dẫn 
+đến "dùng dao mổ trâu giết gà" (over-engineering). Vấn đề không nằm ở việc biết 
+bao nhiêu công nghệ, mà ở quy trình — khả năng ước lượng con số và đánh đổi kiến 
+trúc dựa trên tải thực tế.
+
+Bài học triển khai một process service bằng C#/ASP.NET Core, chạy bằng Docker Compose, 
+giả lập 4 bước của một buổi phỏng vấn thiết kế hệ thống:
+- Phần 2.1: thực hành dựng service rồi gọi các endpoint /process/* để quan sát 
+  từng bước biến input thành phân tích kiến trúc.
+- Phần 2.2: lý thuyết hệ thống hoá bản chất của khung tư duy 4 bước — clarification 
+  → estimation → high-level design → deep dive — kèm các edge case điển hình khi 
+  áp dụng trên bàn phỏng vấn.
+
+--------------------------------------------------------------------------------
+2. CÁC KHÁI NIỆM CỐT LÕI
+Bài tuân theo Thực hành dẫn dắt Lý thuyết. Học viên tự tay gọi từng endpoint mô 
+phỏng 4 bước thiết kế, quan sát cách con số ước lượng dẫn dắt lựa chọn kiến trúc, 
+rồi quay lại phần lý thuyết để đối chiếu định nghĩa với những kết quả thực nghiệm.
+
+2.1. THỰC HÀNH
+
+2.1.1. Chuẩn bị source code và môi trường
+- Mục đích: lấy source code và dựng process service mô phỏng quy trình thiết kế 
+  4 bước để quan sát cách input quyết định kiến trúc.
+- Source: StarCi-Academy/sd-1-fundamentals-of-system-design-3-system-design-process 
+  trên GitHub; Docker Compose và file hands-on nằm trong thư mục .docker.
+
+* Các bước thực hiện:
+# Bước 1: Clone repository về máy local
+git clone https://github.com/StarCi-Academy/sd-1-fundamentals-of-system-design-3-system-design-process.git
+
+# Bước 2: Vào thư mục chứa file compose của bài học
+cd sd-1-fundamentals-of-system-design-3-system-design-process
+
+
+2.1.2. Kiến trúc / thành phần
+- Process Service: ứng dụng ASP.NET Core đóng vai "chuyên gia tư vấn kiến trúc" với 
+  4 endpoint đại diện cho 4 bước thiết kế.
+
+* Các endpoint của Process Service (Port 8083):
++-------------------------+-----------------------------------------------------+
+| Endpoint                | Vai trò trong Quy trình Thiết kế                    |
++-------------------------+-----------------------------------------------------+
+| /process/1-clarify      | Làm rõ yêu cầu (Functional vs Non-functional)       |
+| /process/2-estimate     | Ước lượng quy mô (QPS, Storage, Memory...)          |
+| /process/3-design       | Thiết kế cấp cao (High-Level Architecture diagram)   |
+| /process/4-deep-dive    | Tinh chỉnh Bottleneck (Chi tiết và cách khắc phục) |
++-------------------------+-----------------------------------------------------+
+
+Mô hình:
+User ----[ HTTP :8083 ]----> Process Service ----[ API Route Handlers ]
+                                             |-- Step 1: Clarify
+                                             |-- Step 2: Estimate
+                                             |-- Step 3: Design
+                                             |-- Step 4: Deep Dive
+(Hình 1: User gọi Process Service ở cổng 8083; mỗi endpoint `/process/<step>` 
+map tới một handler trong chuỗi 4 bước thiết kế hệ thống.)
+
+
+2.1.3. Giải thích code và bản chất
+Trọng tâm: vì sao mỗi bước khử một loại bất định, và vì sao con số ước lượng — 
+không phải tên công nghệ — mới là thứ định hình kiến trúc.
+
+2.1.3.1. ProcessController.cs — Chuỗi 4 bước của Senior Architect
+Dưới đây là mã nguồn C# thực tế từ repository xử lý 4 bước thiết kế hệ thống.
+
+--------------------------------------------------
+using Microsoft.AspNetCore.Mvc;
+
+namespace ProcessService;
+
+[ApiController]
+[Route("process")]
+public class ProcessController : ControllerBase
+{
+    private readonly ILogger<ProcessController> _logger;
+
+    public ProcessController(ILogger<ProcessController> logger) => _logger = logger;
+
+    // GET /process/1-clarify — Step 1: Phân tách functional & non-functional
+    [HttpGet("1-clarify")]
+    public IActionResult Clarify([FromQuery] string name = "URL Shortener")
+    {
+        _logger.LogInformation("Clarifying requirements for: {Name}", name);
+        return Ok(new
+        {
+            step = "1. Requirements Clarification",
+            functional = new[]
+            {
+                $"Core feature for {name} (e.g., shorten URL & redirect)",
+                "Custom alias support",
+                "Link expiration",
+            },
+            nonFunctional = new[]
+            {
+                "High Availability: 99.99% (redirects must never fail)",
+                "Low Latency: < 50ms for redirects",
+                "Scalability: Support 100M new URLs per month",
+                "Read-heavy: 10:1 Read-to-Write ratio",
+            },
+        });
+    }
+
+    // GET /process/2-estimate — Step 2: Ước lượng thô (Back-of-the-envelope)
+    [HttpGet("2-estimate")]
+    public IActionResult Estimate([FromQuery] long newUrls = 100_000_000)
+    {
+        _logger.LogInformation("Estimating scale for new URLs per month: {NewUrls}", newUrls);
+        
+        // 1 month = 30 days = 2,592,000 seconds (làm tròn thô ≈ 2.5 triệu giây)
+        double secondsInMonth = 30.0 * 24 * 3600;
+        
+        var writeQps = (long)Math.Ceiling(newUrls / secondsInMonth);
+        // Tỷ lệ đọc:ghi là 10:1 chốt ở Bước 1
+        var readQps = writeQps * 10;
+        
+        // Giả định trung bình 500 bytes mỗi URL ghi nhận
+        var storagePerMonthGb = newUrls * 500.0 / (1024 * 1024 * 1024);
+        var storageFor10YearsTb = storagePerMonthGb * 12 * 10 / 1024;
+        
+        // Peak QPS (tải đỉnh) gấp 5 lần QPS trung bình để kích thước hạ tầng
+        var peakQps = (writeQps + readQps) * 5;
+
+        return Ok(new
+        {
+            step = "2. Back-of-the-envelope Estimation",
+            results = new
+            {
+                writeQps,
+                readQps,
+                peakQps,
+                storageFor10Years = $"{storageFor10YearsTb:F2} TB",
+            },
+            // Cây quyết định động: số QPS đỉnh sẽ chọn thiết kế SQL hay NoSQL
+            conclusion = peakQps > 1000
+                ? "Recommendation: Distributed NoSQL + Redis Cache required"
+                : "Recommendation: Relational DB with Read Replicas might be enough",
+        });
+    }
+
+    // GET /process/3-design — Step 3: Phác thảo thiết kế cấp cao
+    [HttpGet("3-design")]
+    public IActionResult Design()
+    {
+        _logger.LogInformation("Generating High-Level Design");
+        return Ok(new
+        {
+            step = "3. High-Level Design",
+            components = new[]
+            {
+                "Load Balancer",
+                "Web Servers (API Nodes)",
+                "Key-Value Store (Cassandra/DynamoDB)",
+                "Distributed Cache (Redis)",
+                "Hash Generator Service (Base62 + Zookeeper)",
+            },
+        });
+    }
+
+    // GET /process/4-deep-dive — Step 4: Tinh chỉnh bottleneck & giải pháp
+    [HttpGet("4-deep-dive")]
+    public IActionResult DeepDive()
+    {
+        _logger.LogInformation("Analyzing bottlenecks");
+        return Ok(new
+        {
+            step = "4. Deep Dive & Bottlenecks",
+            issues = new[]
+            {
+                new
+                {
+                    component = "Database",
+                    problem = "Write-heavy load causing contention",
+                    solution = "Database Sharding or Write-ahead logging optimization",
+                },
+                new
+                {
+                    component = "API Nodes",
+                    problem = "Synchronous processing of heavy tasks",
+                    solution = "Introduce Message Queue (RabbitMQ/Kafka) for Async processing",
+                },
+            },
+            expertTip = "Don't jump to Microservices too early. Start with Monolith if MVP.",
+        });
+    }
+}
+--------------------------------------------------
+
+
+2.1.3.2. Program.cs — Nơi cấu hình cổng khởi chạy ứng dụng
+Dưới đây là cách ASP.NET Core cấu hình cổng lắng nghe HTTP dựa trên biến môi trường:
+
+--------------------------------------------------
+var builder = WebApplication.CreateBuilder(args);
+
+// Đăng ký Controllers
+builder.Services.AddControllers();
+
+// Đọc cổng PORT từ biến môi trường của Docker (mặc định là 3000)
+var port = Environment.GetEnvironmentVariable("PORT") ?? "3000";
+builder.WebHost.UseUrls($"http://+:{port}");
+
+var app = builder.Build();
+
+// Bản đồ hóa các Endpoint sử dụng Attribute Routing
+app.MapControllers();
+
+app.Run();
+--------------------------------------------------
+
+
+2.1.3.3. Chi tiết Cấu hình docker-compose (Mapping Port & biến môi trường)
+-------------------------------------------------------------------------
+Để chạy dịch vụ tư vấn quy trình thiết kế và cho phép máy của bạn (máy Host) có thể 
+gọi API kiểm thử vào bên trong Docker Container, ta xem file cấu hình sau:
+
+* FILE: compose.yaml (Cấu hình container duy nhất chạy Process Service)
+-----------------------------------------------------------------------------
+name: 3-system-design-process-csharp
+
+services:
+  process-service:
+    build:
+      # Build từ thư mục process-service nằm song song với .docker
+      context: ../process-service
+      dockerfile: Dockerfile
+    container_name: 3-system-design-process-csharp-process-service
+    ports:
+      # Cú pháp: "[CỔNG MÁY HOST]:[CỔNG TRONG CONTAINER]"
+      # Chúng ta map cổng 8083 ở ngoài Windows vào cổng 3000 bên trong container.
+      - "8083:3000"
+    environment:
+      # Cấu hình biến môi trường PORT để ứng dụng ASP.NET Core lắng nghe đúng cổng 3000
+      - PORT=3000
+    restart: unless-stopped
+    networks:
+      - 3-system-design-process-csharp-network
+
+networks:
+  3-system-design-process-csharp-network:
+    name: 3-system-design-process-csharp-network
+-------------------------------------------------------------
+
+* GIẢI THÍCH VỀ CƠ CHẾ PORT FORWARDING (MAPPING CỔNG) & LINK VỚI CODE C#:
+1. **Liên kết Port:** ASP.NET Core trong code `Program.cs` đọc `Environment.GetEnvironmentVariable("PORT")` 
+   và lắng nghe tại cổng `3000`. Khi Docker khởi chạy container, nó đọc thẻ `ports: - "8083:3000"` 
+   và thực hiện Port Forwarding từ cổng `8083` ngoài máy Windows chuyển tiếp vào cổng `3000` của container.
+2. **Cơ chế gọi API:** Từ trình duyệt của bạn ở máy Windows, bạn gõ `http://localhost:8083/process/1-clarify`. 
+   Lượt truy cập đi qua cổng `8083` của Host -> Docker Daemon forward tới cổng `3000` của container 
+   -> Kestrel Web Server của .NET Core đón nhận -> routing của `ProcessController` khớp route 
+   `process/1-clarify` và trả về JSON.
+
+
+2.1.4. Chuẩn bị & khởi chạy
+2.1.4.1. Điều kiện cần trước
+- Docker Desktop / Docker Engine + Compose plugin.
+- Windows: dùng Invoke-RestMethod thay cho curl.
+
+2.1.4.2. Khởi động stack
+docker compose up -d --build
+
+Sau khi khởi chạy thành công, API sẵn sàng đón nhận request ở cổng 8083.
+
+
+2.1.5. Kiểm thử
+5 luồng kiểm chứng:
+- Luồng 1 (GET /process/1-clarify): Quan sát danh sách yêu cầu hệ thống rút gọn.
+- Luồng 2 (GET /process/2-estimate): Xem kết quả tính toán QPS và dung lượng ổ đĩa.
+- Luồng 3 (GET /process/3-design): Phác thảo sơ đồ thực thể cấp cao của URL Shortener.
+- Luồng 4 (GET /process/4-deep-dive): Đọc phân tích bottleneck và mẹo chống over-engineering.
+- Luồng 5 (So sánh 1M và 100M URLs): Gọi `/process/2-estimate?newUrls=1000000` và 
+  `/process/2-estimate?newUrls=100000000` để thấy sự thay đổi kiến trúc được đề xuất.
+
+
+2.1.6. Dọn tài nguyên
+docker compose down -v
+
+
+2.1.7. Đọc thêm
+- System Design Interview Framework: Khung phỏng vấn chuẩn 4 bước.
+- Back-of-the-envelope calculations: Cách tính nhẩm nhanh các thông số phần cứng.
+- Sync vs Async Trade-off: So sánh đồng bộ và bất đồng bộ khi thiết kế hệ thống.
+
+
+2.2. LÝ THUYẾT
+
+2.2.1. Bản chất
+Quy trình thiết kế hệ thống là một chuỗi hành động có tính toán để loại bỏ các yếu tố 
+bất định. Không bao giờ được phép chọn công nghệ khi chưa có dữ liệu đầu vào.
+
+- Bước 1 - Làm rõ yêu cầu (Clarification): Định vị ranh giới hệ thống. Cần làm rõ 
+  ngay tỷ lệ đọc/ghi, lượng người dùng hoạt động hàng ngày (DAU), và mức độ cam kết 
+  sẵn sàng (Availability SLA).
+- Bước 2 - Ước lượng quy mô (Estimation): Sử dụng các phép toán tính nhẩm thô 
+  (Back-of-the-envelope) để quy đổi số lượng user thành QPS và dung lượng ổ đĩa. 
+  Mục đích để xác định quy mô tải nằm ở ngưỡng nào (1 server đơn lẻ xử lý được, 
+  hay cần cụm phân tán).
+- Bước 3 - Thiết kế cấp cao (High-Level Design): Vẽ các thành phần cơ bản (Client, 
+  Load Balancer, Web Server, Database, Cache) và luồng đi của dữ liệu.
+- Bước 4 - Tinh chỉnh chi tiết (Deep Dive): Phân tích sâu từng thành phần xem cái nào 
+  dễ bị quá tải (Bottleneck) dưới tải đỉnh (Peak QPS), từ đó đưa ra giải pháp (Sharding, 
+  Caching, Message Queues).
+
+
+2.2.2. Các trường hợp biên (edge cases) cần lưu ý
+- Over-engineering quá sớm: Thiết kế cụm Microservices phức tạp và tốn kém khi lượng 
+  truy cập thực tế chỉ cần 1 node Monolith chạy trên Kestrel.
+- Bỏ quên Single Point of Failure (SPOF): Chỉ vẽ 1 Web API node hoặc 1 DB chính mà 
+  không có slave/replica hoặc cơ chế failover tự động.
+- Sizing hạ tầng theo QPS trung bình: Dẫn đến sập hệ thống vào thời điểm cao điểm 
+  (như flash sale hoặc sự kiện lớn). Bắt buộc phải sizing hệ thống theo Peak QPS.
+
+--------------------------------------------------------------------------------
+3. TỔNG KẾT & CÁC CÂU HỎI PHỎNG VẤN THƯỜNG GẶP
+--------------------------------------------------------------------------------
+
+- Câu hỏi 1: Tại sao cần làm bước Estimation trước khi thiết kế?
+  Trả lời: Ước lượng giúp định lượng bài toán. Nếu QPS thấp, ta chọn giải pháp đơn giản 
+  để tiết kiệm chi phí; nếu QPS cực lớn, ta thiết kế kiến trúc phân tán ngay từ đầu.
+
+- Câu hỏi 2: Sự khác biệt lớn nhất giữa Junior và Senior trong thiết kế là gì?
+  Trả lời: Junior chú trọng vào công nghệ (Kafka, Redis, Docker). Senior chú trọng 
+  vào làm rõ yêu cầu, tính toán tải thực tế, và đưa ra quyết định đánh đổi (trade-offs) 
+  để tìm kiến trúc phù hợp nhất.
+
+- Câu hỏi 3: Nếu yêu cầu hệ thống thay đổi ở Bước 4, bạn sẽ làm gì?
+  Trả lời: Thiết kế hệ thống là vòng lặp. Nếu xuất hiện yêu cầu mới, ta quay ngược 
+  lại bước 1 và 2 để tính toán lại tải trọng, cập nhật sơ đồ thiết kế.
+
+- Câu hỏi 4: Vì sao bước Làm rõ yêu cầu phải đến trước bước Ước lượng?
+  Trả lời: Bước ước lượng cần các giả định như tỷ lệ đọc/ghi, kích thước bản ghi. 
+  Các giả định này chỉ được xác nhận ở bước làm rõ yêu cầu. Nếu làm ngược, ta sẽ 
+  ước lượng trên số liệu sai lệch.
+
+- Câu hỏi 5: Khi nào nên chọn NoSQL thay cho SQL?
+  Trả lời: Chọn NoSQL khi lượng ghi (write QPS) vượt quá khả năng scale-up của DB 
+  quan hệ, dữ liệu có cấu trúc động, ít quan hệ phức tạp và không đòi hỏi các giao 
+  dịch ACID đa bảng quá chặt chẽ.
+
+- Câu hỏi 6: Xử lý thế nào khi interviewer yêu cầu thêm tính năng mới giữa buổi phỏng vấn?
+  Trả lời: Bình tĩnh tiếp nhận, quay lại bước ước lượng để xem tính năng mới làm tăng 
+  bao nhiêu QPS/dung lượng, sau đó bổ sung thành phần tương ứng vào sơ đồ thiết kế và 
+  phân tích trade-off.
+
+- Câu hỏi 7: Vì sao "peakQps" quan trọng hơn "averageQps" khi chọn hạ tầng?
+  Trả lời: Hạ tầng được kích thước theo peak, vì tail latency và outage xảy ra khi tải 
+  đạt đỉnh, không phải lúc tải trung bình. Nếu chỉ sizing theo average, hệ thống sẽ 
+  sập đúng lúc cao điểm.
+
+
+================================================================================
+II. TỔNG KẾT NHỮNG KIẾN THỨC CẦN NẮM VỮNG (.NET CHUYÊN SÂU)
+================================================================================
+
+Đối với một lập trình viên .NET Core, khi áp dụng quy trình thiết kế hệ thống, 
+bạn cần làm chủ các khía cạnh kỹ thuật sau:
+
+1. ƯỚC LƯỢNG KHẢ NĂNG CHỊU TẢI CỦA MỘT NODE .NET (CAPACITY BENCHMARKING)
+Để đưa ra quyết định kiến trúc đúng đắn ở bước 2, bạn cần nắm rõ khả năng chịu tải 
+thực tế của một máy chủ ASP.NET Core (Kestrel) chạy độc lập:
+- Kestrel là một web server có hiệu năng cực kỳ cao. Với các tác vụ I/O nhẹ (đọc cache, 
+  health check), một instance ASP.NET Core có thể dễ dàng xử lý 20,000 - 50,000 QPS.
+- Tuy nhiên, khi có kết nối Database (EF Core), hiệu năng thực tế thường giảm xuống 
+  chỉ còn 1,000 - 3,000 QPS do nghẽn I/O Database và overhead của ORM.
+- Do đó, nếu bước Estimation chỉ ra Peak QPS > 3,000, bạn bắt buộc phải đề xuất 
+  các phương án scale-out (nhiều API Node) hoặc cài đặt Cache Layer (Redis) trước DB.
+
+2. TRÁNH INTEGER DIVISION BUGS TRONG PHÉP TÍNH ƯỚC LƯỢNG (C#)
+Khi viết mã nguồn tính toán ước lượng trong C#, cần đặc biệt chú ý kiểu dữ liệu:
+- Phép chia hai số nguyên (ví dụ: `newUrls / secondsInMonth` với các biến kiểu `long`) 
+  sẽ tự động làm tròn xuống (integer division), làm sai lệch hoàn toàn kết quả QPS.
+- Luôn ép kiểu (cast) một trong hai số về `double` hoặc `decimal` trước khi chia, 
+  và sử dụng `Math.Ceiling()` để làm tròn lên khi ước tính tải trọng.
+
+3. TỪ MONOLITH ĐẾN MICROSERVICES: KHỞI ĐẦU BẰNG MODULAR MONOLITH (NET CORE)
+Thực hiện lời khuyên "Start with Monolith" trong thế giới .NET bằng kiến trúc 
+**Modular Monolith**:
+- Thay vì chia nhỏ hệ thống thành các Microservices độc lập quá sớm (gây khó khăn 
+  trong triển khai và debug), hãy chia hệ thống thành các **Class Libraries** (Assembly) 
+  riêng biệt trong cùng một Solution .NET.
+- Mỗi module giao tiếp với nhau thông qua interface hoặc một In-Memory Message Bus 
+  (như MediatR).
+- Khi hệ thống thực sự cần scale-out một module cụ thể do tải tăng cao (theo ước lượng 
+  bước 2), ta chỉ việc tách Class Library đó ra thành một Web API service độc lập 
+  và kết nối qua RabbitMQ/Kafka mà không cần đập đi xây lại toàn bộ code.
+
+4. TỐI ƯU HÓA HIỆU NĂNG JSON SERIALIZATION TRÊN SẢN PHẨM LỚN
+Trong các API xử lý tải cao, việc JSON serialization/deserialization chiếm dụng 
+nhiều tài nguyên CPU và RAM (do cơ chế Reflection).
+- Trong .NET Core, hãy sử dụng **System.Text.Json Source Generators**. Cơ chế này 
+  sẽ sinh code serialize tại thời điểm build (compile-time) thay vì runtime reflection.
+- Giúp giảm đáng kể lượng CPU sử dụng và cấp phát bộ nhớ (GC allocation), cải thiện 
+  Latency cho các API có phản hồi lớn.
+================================================================================
