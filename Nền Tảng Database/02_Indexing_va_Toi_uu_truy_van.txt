@@ -1,0 +1,465 @@
+================================================================================
+INDEXING VÀ TỐI ƯU TRUY VẤN: TỪ SEQUENTIAL SCAN TỚI B-TREE (.NET VERSION)
+================================================================================
+
+Tìm hiểu vì sao một database index biến câu lệnh full-table scan (quét toàn bảng) 
+thành B-tree lookup (tra cứu cây) gần như tức thời, dựa trên selectivity, query 
+planner và EXPLAIN ANALYZE để "đo, đừng đoán".
+
+--------------------------------------------------------------------------------
+I. NỘI DUNG BÀI HỌC
+--------------------------------------------------------------------------------
+
+1. LỜI MỞ ĐẦU
+"Trang danh sách sản phẩm load mất 8 giây khi bảng có vài triệu dòng — em sẽ làm gì?" 
+— một Senior Engineer hỏi trong buổi phỏng vấn. Một Mid-level Developer đáp: 
+"Em sẽ thêm cache Redis trước database cho nhanh." Câu trả lời thiếu chiều sâu: 
+cache chỉ giấu triệu chứng, còn gốc rễ là database phải quét toàn bộ bảng 
+(sequential scan) để lọc ra vài dòng — mỗi lần cache miss, mỗi truy vấn mới đều 
+đập lại vào vết thương đó. Vấn đề nằm ở cách dữ liệu được tổ chức để tra cứu, 
+không phải ở chuyện đặt thêm một lớp đệm.
+
+Bài học triển khai một service tra cứu sản phẩm bằng C#/.NET Core trên nền 
+PostgreSQL, chạy bằng Docker Compose, với bảng products 100.000 dòng:
+- Phần 2.1: thực hành seed dữ liệu, chạy cùng một truy vấn ở hai chế độ — ép 
+  sequential scan và để planner dùng index scan — rồi đọc thẳng EXPLAIN ANALYZE 
+  để quan sát sự khác biệt về plan và executionTimeMs.
+- Phần 2.2: lý thuyết hệ thống hoá bản chất của B-tree index, selectivity và 
+  query planner, kèm các edge case điển hình khi index phản tác dụng.
+
+--------------------------------------------------------------------------------
+2. CÁC KHÁI NIỆM CỐT LÕI
+Bài tuân theo Thực hành dẫn dắt Lý thuyết. Học viên tự tay seed dữ liệu, ép 
+database chạy hai kiểu plan và đọc số đo thật từ EXPLAIN ANALYZE, rồi quay lại 
+phần lý thuyết để đối chiếu định nghĩa với những kết quả thực nghiệm.
+
+2.1. THỰC HÀNH
+
+2.1.1. Chuẩn bị dữ liệu và môi trường
+- Mục đích: dựng backend ASP.NET Core kết nối PostgreSQL để seed bảng products 
+  100,000 dòng, sau đó đo cùng một truy vấn ở chế độ có và không có index bằng 
+  EXPLAIN ANALYZE.
+- Source: StarCi-Academy/sd-2-database-fundamentals-1-indexing-and-query-optimization 
+  trên GitHub; Docker Compose và code C# nằm trong thư mục 2-csharp.
+
+* Các bước thực hiện:
+# Bước 1: Clone repository về máy local
+git clone https://github.com/StarCi-Academy/sd-2-database-fundamentals-1-indexing-and-query-optimization.git
+
+# Bước 2: Vào thư mục chứa code của bài học
+cd sd-2-database-fundamentals-1-indexing-and-query-optimization/2-csharp
+
+
+2.1.2. Kiến trúc / thành phần
+- PostgreSQL: database chứa bảng `products` với các index (composite index 
+  category + price, brand index, sku index).
+- Backend (ASP.NET Core Web API): sử dụng Entity Framework Core kết nối với 
+  PostgreSQL để thực hiện seed dữ liệu theo batch, thực hiện truy vấn và gọi 
+  EXPLAIN ANALYZE trực tiếp thông qua ADO.NET Connection để lấy kết quả plan thô.
+
+* Bảng phân bổ cổng và vai trò:
++-------------+-----------------+----------------------------------------------+
+| Thành phần  | Cổng (Port)     | Vai trò                                      |
++-------------+-----------------+----------------------------------------------+
+| Backend API | 3001            | API: seed, query with/no index, explain, stats|
+| PostgreSQL  | 5432            | Lưu trữ bảng products, giữ B-tree index.     |
++-------------+-----------------+----------------------------------------------+
+
+Mô hình:
+Client ---> API Backend :3001 ---> [EXPLAIN ANALYZE] ---> PostgreSQL :5432
+                                                               |
+                                                  [Query Planner tự quyết định]
+                                                   |                         |
+                                            [Sequential Scan]          [Index Scan]
+                                            (Quét toàn bộ Heap)       (B-Tree Lookup)
+
+
+2.1.3. Giải thích mã nguồn C# và cơ chế liên kết cấu hình
+Trọng tâm: cách C# định nghĩa index bằng Fluent API trong EF Core, ép quét tuần tự 
+(Sequential Scan) bằng cách tắt tạm thời index scan trong transaction, và cách đọc 
+kết quả EXPLAIN ANALYZE trực tiếp.
+
+2.1.3.1. SqlDbContext.cs — Định nghĩa B-tree Index bằng Fluent API
+Trong EF Core, chúng ta cấu hình các index trực tiếp tại phương thức `OnModelCreating` 
+để tự động đồng bộ xuống Database.
+
+--------------------------------------------------
+using Microsoft.EntityFrameworkCore;
+using IndexingOptimization.Models;
+
+namespace IndexingOptimization.Data
+{
+    public class SqlDbContext : DbContext
+    {
+        public SqlDbContext(DbContextOptions<SqlDbContext> options) : base(options) {}
+
+        public DbSet<ProductEntity> Products => Set<ProductEntity>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            base.OnModelCreating(modelBuilder);
+            modelBuilder.Entity<ProductEntity>(entity =>
+            {
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.CreatedAt).HasDefaultValueSql("NOW()");
+
+                // 1. Tạo Composite Index (Chỉ mục hỗn hợp) trên cả 2 cột [category, price]
+                // Phục vụ các câu query lọc theo category, hoặc lọc category + sort price.
+                entity.HasIndex(e => new { e.Category, e.Price }).HasDatabaseName("idx_category_price");
+
+                // 2. Tạo Single Index trên cột brand
+                entity.HasIndex(e => e.Brand).HasDatabaseName("idx_brand");
+
+                // 3. Tạo Unique Index (chỉ mục duy nhất) trên cột sku
+                entity.HasIndex(e => e.Sku).HasDatabaseName("idx_sku").IsUnique();
+            });
+        }
+    }
+}
+--------------------------------------------------
+
+
+2.1.3.2. ProductsService.cs — Seed dữ liệu theo Batch
+Để chèn 100,000 bản ghi cực kỳ nhanh, ta thực hiện chia nhỏ dữ liệu thành từng 
+lô (Batch) 500 bản ghi trước khi gọi `SaveChangesAsync`. Việc này tránh lỗi 
+tràn bộ nhớ hoặc nghẽn transaction quá lâu.
+
+--------------------------------------------------
+public async Task<object> SeedAsync(int count)
+{
+    var rand = new Random();
+    int batchSize = 500;
+    int inserted = 0;
+
+    for (int i = 0; i < count; i += batchSize)
+    {
+        int currentBatchSize = Math.Min(batchSize, count - i);
+        var batch = new List<ProductEntity>();
+
+        for (int j = 0; j < currentBatchSize; j++)
+        {
+            var adjective = Adjectives[rand.Next(Adjectives.Length)];
+            var noun = Nouns[rand.Next(Nouns.Length)];
+            var brand = Brands[rand.Next(Brands.Length)];
+            var name = $"{brand} {adjective} {noun}";
+            var sku = $"{((char)('A' + rand.Next(26)))}{((char)('A' + rand.Next(26)))}-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}-{i + j}";
+            var price = Math.Round(rand.NextDouble() * 999.0 + 1.0, 2);
+            var category = Categories[rand.Next(Categories.Length)];
+            var description = $"High-quality {adjective.ToLower()} {noun.ToLower()} by {brand}.";
+
+            batch.Add(new ProductEntity
+            {
+                Id = Guid.NewGuid(),
+                Name = name,
+                Sku = sku,
+                Price = (decimal)price,
+                Category = category,
+                Brand = brand,
+                Description = description,
+                Stock = rand.Next(1000),
+                Rating = (decimal)Math.Round(rand.NextDouble() * 4.0 + 1.0, 1),
+                CreatedAt = DateTime.UtcNow
+            });
+        }
+
+        _context.Products.AddRange(batch);
+        await _context.SaveChangesAsync();
+        inserted += currentBatchSize;
+    }
+
+    return new { inserted };
+}
+--------------------------------------------------
+
+
+2.1.3.3. Ép Sequential Scan (FindWithoutIndexAsync)
+Để chứng minh chi phí của việc quét tuần tự, ta sử dụng một Transaction và thực thi 
+câu lệnh cấu hình `SET enable_indexscan = OFF` để ép Postgres tắt tính năng quét 
+chỉ mục. Chúng ta dùng `try-finally` để chắc chắn khôi phục lại cấu hình cho 
+connection pool sử dụng ở các request tiếp theo.
+
+--------------------------------------------------
+public async Task<object> FindWithoutIndexAsync(string category)
+{
+    var sw = new Stopwatch();
+    sw.Start();
+
+    List<ProductEntity> rows;
+    // Bắt đầu transaction để duy trì cấu hình SET cục bộ trên connection này
+    using (var transaction = await _context.Database.BeginTransactionAsync())
+    {
+        // Ép tắt quét chỉ mục (Index Scan) và quét bitmap (Bitmap Scan)
+        await _context.Database.ExecuteSqlRawAsync("SET enable_indexscan = OFF");
+        await _context.Database.ExecuteSqlRawAsync("SET enable_bitmapscan = OFF");
+
+        rows = await _context.Products
+            .FromSqlRaw("SELECT * FROM products WHERE category = {0} ORDER BY price ASC", category)
+            .ToListAsync();
+
+        // Khôi phục lại cấu hình ban đầu
+        await _context.Database.ExecuteSqlRawAsync("SET enable_indexscan = ON");
+        await _context.Database.ExecuteSqlRawAsync("SET enable_bitmapscan = ON");
+
+        await transaction.CommitAsync();
+    }
+
+    sw.Stop();
+    return new { rows, executionTimeMs = Math.Round(sw.Elapsed.TotalMilliseconds, 3) };
+}
+--------------------------------------------------
+
+
+2.1.3.4. Gọi trực tiếp EXPLAIN ANALYZE bằng ADO.NET Connection
+Để lấy chuỗi văn bản (plan thô) của lệnh `EXPLAIN ANALYZE`, chúng ta truy xuất 
+trực tiếp xuống connection gốc `DbConnection` mà EF Core đang quản lý.
+
+--------------------------------------------------
+public async Task<object> ExplainQueryAsync(string sql)
+{
+    var planLines = new List<string>();
+    
+    // Lấy connection hiện tại của EF Core (Lưu ý: Không dùng 'using' để dispose 
+    // connection này, tránh làm hỏng các query tiếp theo của DbContext)
+    var conn = _context.Database.GetDbConnection();
+    
+    if (conn.State != ConnectionState.Open) 
+        await conn.OpenAsync();
+
+    using (var cmd = conn.CreateCommand())
+    {
+        cmd.CommandText = "EXPLAIN ANALYZE " + sql;
+        using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+            {
+                planLines.Add(reader.GetString(0)); // Lấy cột Query Plan đầu tiên
+            }
+        }
+    }
+    
+    return new { plan = string.Join("\n", planLines) };
+}
+--------------------------------------------------
+
+
+2.1.3.5. Chi tiết Cấu hình docker-compose
+Chúng ta tạo file compose cục bộ để chạy ứng dụng độc lập:
+
+* FILE: compose.yaml
+--------------------------------------------------
+name: indexing-optimization-csharp
+
+services:
+  # Container Postgres lưu trữ dữ liệu
+  postgres:
+    image: postgres:16-alpine
+    container_name: indexing-postgres-csharp
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: indexing_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  # Container Web API .NET
+  backend:
+    build:
+      context: ../2-csharp
+      dockerfile: Dockerfile
+    container_name: indexing-backend-csharp
+    ports:
+      - "3001:3001"
+    environment:
+      PORT: "3001"
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: indexing_db
+    depends_on:
+      - postgres
+    restart: unless-stopped
+
+volumes:
+  pg_data: {}
+--------------------------------------------------
+
+
+2.1.4. Chuẩn bị & khởi chạy
+1.  **Khởi động các dịch vụ:** `docker compose up -d --build`
+2.  **Seed 100,000 dòng dữ liệu để quan sát chênh lệch hiệu năng rõ rệt:**
+    `Invoke-RestMethod -Method Post -Uri "http://localhost:3001/api/seed/100000"`
+3.  **Gọi truy vấn không index (Seq Scan):**
+    `Invoke-RestMethod -Uri "http://localhost:3001/api/query/no-index?category=Electronics"`
+4.  **Gọi truy vấn có index (Index Scan):**
+    `Invoke-RestMethod -Uri "http://localhost:3001/api/query/with-index?category=Electronics&minPrice=100"`
+5.  **Đọc kế hoạch thực thi (Query Plan):**
+    `Invoke-RestMethod -Uri "http://localhost:3001/api/compare"`
+    (So sánh trực tiếp kế hoạch thực thi Seq Scan vs Index Scan).
+6.  **Xem thống kê lượt sử dụng Index:**
+    `Invoke-RestMethod -Uri "http://localhost:3001/api/stats"`
+
+
+2.1.5. Dọn tài nguyên
+docker compose down -v
+
+--------------------------------------------------------------------------------
+2.2. LÝ THUYẾT VỀ DATABASE INDEX & BẢN CHẤT CỦA B-TREE / B+ TREE
+--------------------------------------------------------------------------------
+
+2.2.1. Bản chất
+Bản chất của việc tạo Index (chỉ mục) là cấu trúc lại dữ liệu tìm kiếm nhằm đánh đổi 
+tốc độ ghi (Write) và dung lượng bộ nhớ để lấy tốc độ đọc (Read) tối đa. 
+Khi không có index, database buộc phải thực hiện **Sequential Scan** (duyệt tuần 
+tự từng dòng dữ liệu từ đầu tới cuối bảng - độ phức tạp $O(n)$). Khi có index, 
+database tra cứu dựa trên cấu trúc Cây giúp hạ độ phức tạp xuống $O(\log n)$.
+
+2.2.2. Tìm hiểu Thuật toán B-Tree và cấu trúc cải tiến B+ Tree
+Hầu hết các hệ quản trị cơ sở dữ liệu quan hệ (PostgreSQL, MySQL, SQL Server) đều 
+sử dụng cấu trúc **B+ Tree** (một dạng cải tiến của B-Tree) để triển khai chỉ mục.
+
+* BẢN CHẤT THUẬT TOÁN B-TREE & B+ TREE:
+1.  **B-Tree (Balanced Tree - Cây cân bằng):**
+    - Là cây tìm kiếm tự cân bằng nhiều nhánh (tổng quát hóa của cây tìm kiếm nhị phân).
+    - Mỗi Node (Nút) của cây có thể chứa nhiều hơn một khóa (Key) và nhiều hơn hai con.
+    - Trong B-Tree truyền thống, mỗi Node lưu cả **Khóa tìm kiếm** và **Dữ liệu thực tế** 
+      (hoặc con trỏ trỏ tới bản ghi dữ liệu trên đĩa - Heap Pointer).
+      
+2.  **B+ Tree (Sự cải tiến vượt bậc):**
+    - Đây là cấu trúc thực tế được áp dụng trong Database.
+    - **Nút trung gian (Internal Node):** Chỉ lưu trữ các Khóa tìm kiếm (Keys) và 
+      các con trỏ trỏ tới các nút con. Hoàn toàn KHÔNG lưu trữ dữ liệu bản ghi.
+    - **Nút lá (Leaf Node):** Lưu trữ toàn bộ các Khóa tìm kiếm VÀ các con trỏ trỏ tới 
+      dữ liệu thực tế ở đĩa cứng (Heap).
+    - **Liên kết lá (Leaf Linking):** Tất cả các Nút lá được nối với nhau theo một 
+      danh sách liên kết đôi (Doubly Linked List) tuần tự theo thứ tự tăng dần của khóa.
+
+* Sơ đồ cấu trúc một B+ Tree:
+
+              [   30   |   60   ]             <--- Nút gốc (Root Node) - Chỉ chứa Key
+             /         |         \
+    [ 10 | 20 ]   [ 40 | 50 ]   [ 70 | 80 ]   <--- Nút trung gian (Internal) - Chỉ chứa Key
+    /    |    \   /    |    \   /    |    \
+  [L1] <===> [L2] <===> [L3] <===> [L4]       <--- Các Nút lá (Leaf Nodes) - Chứa Key + Data Pointer
+                                                   Nối nhau bằng Linked List ( <===> )
+
+  *Cấu trúc bên trong một Nút lá (Leaf Node):*
+  +-----------------------------------------------------------+
+  | Key: 10 (Pointer -> Row 10) | Key: 12 (Pointer -> Row 12) | ===> Trỏ tới nút lá kế tiếp
+  +-----------------------------------------------------------+
+
+* TẠI SAO DATABASE DÙNG B+ TREE THAY VÌ BST (NHỊ PHÂN) HAY RED-BLACK TREE?
+1.  **Tối ưu hóa I/O Block đĩa (Yếu tố quyết định):**
+    - Đọc dữ liệu từ đĩa cứng (I/O) cực kỳ chậm so với RAM. Database đọc ghi theo từng 
+      khối (Block/Page - thường là 8KB). 
+    - Một nút của B+ Tree được thiết kế để vừa khít 1 Page. Vì các nút trung gian của 
+      B+ Tree chỉ lưu Key (kích thước nhỏ), một nút có thể chứa hàng trăm, hàng ngàn 
+      khóa (Hệ số rẽ nhánh - Fan-out factor $d$ rất lớn, ví dụ $d=200$).
+    - Cây nhị phân (BST, Red-Black) chỉ có tối đa 2 con ($d=2$).
+2.  **Độ cao cây cực kỳ thấp (Flat Tree):**
+    - Với hệ số rẽ nhánh $d=200$, một B+ Tree chỉ cần độ cao là 3 ($3$ tầng) đã có thể 
+      lưu trữ tới $200^3 = 8,000,000$ phần tử.
+    - Để tra cứu 1 phần tử trong 8 triệu dòng, database chỉ cần tối đa **3 lần đọc đĩa (I/O)**.
+    - Nếu dùng cây nhị phân, độ cao của cây sẽ là $\log_2(8,000,000) \approx 23$ tầng, 
+      đòi hỏi tới **23 lần đọc đĩa**. Hiệu năng sẽ chậm gấp 8 lần.
+3.  **Range Scan (Truy vấn khoảng) vô địch nhờ Danh sách liên kết lá:**
+    - Khi bạn chạy câu lệnh `WHERE price BETWEEN 10 AND 50`:
+      * Database tra cứu tìm khóa `10` bằng cách đi từ nút gốc xuống nút lá ($O(\log n)$).
+      * Khi đã đứng ở nút lá chứa khóa `10`, nó chỉ việc duyệt tuần tự (Sequential Traverse) 
+        dọc theo danh sách liên kết sang các nút lá tiếp theo cho đến khi gặp giá trị `50`.
+      * Không cần phải duyệt quay lui lên các nút cha (Backtracking) như B-Tree hay BST. 
+        Việc này tránh được việc đọc đĩa ngẫu nhiên (Random I/O), tăng tốc truy vấn khoảng 
+        lên hàng trăm lần.
+
+2.2.3. Vai trò của Selectivity (Độ chọn lọc)
+Query Planner của database là một bộ máy tối ưu hóa dựa trên chi phí (Cost-based Optimizer). 
+Nó tự quyết định có dùng Index hay không dựa trên **Selectivity**:
+*   `Selectivity = (Số dòng thoả mãn điều kiện) / (Tổng số dòng trong bảng)`.
+*   Nếu Selectivity **thấp** (ví dụ lọc ra dưới 1% tổng số dòng), index cực kỳ hiệu quả. 
+    DB dùng `Index Scan`.
+*   Nếu Selectivity **cao** (ví dụ lọc ra >20% tổng số dòng), dùng index sẽ phải thực hiện 
+    quá nhiều lượt đọc đĩa ngẫu nhiên (Random I/O) để đối chiếu Heap. DB sẽ bỏ qua index 
+    và quét tuần tự (`Seq Scan`) để đọc khối tuần tự cho nhanh.
+
+2.2.4. Composite Index (Chỉ mục hỗn hợp) và Leftmost Prefix (Tiền tố bên trái)
+*   Index trên cột `(category, price)` được sắp xếp theo thứ tự: Sắp xếp theo `category` 
+    trước, các dòng có cùng `category` sẽ được sắp xếp tiếp theo `price`.
+*   Quy tắc **Leftmost Prefix:** 
+    *   Truy vấn lọc theo `category` -> Dùng được index.
+    *   Truy vấn lọc theo `category` VÀ `price` -> Dùng được index.
+    *   Truy vấn chỉ lọc theo `price` -> **KHÔNG** dùng được index (bị Seq Scan) vì 
+      B+ Tree không được sắp xếp theo `price` độc lập ở cấp độ nút cao nhất.
+
+--------------------------------------------------------------------------------
+3. TỔNG KẾT & CÁC CÂU HỎI PHỎNG VẤN THƯỜNG GẶP
+--------------------------------------------------------------------------------
+
+- Câu hỏi 1: Vì sao một database index lại làm truy vấn nhanh hơn, và nó có nhược điểm gì?
+  Trả lời: Index tổ chức dữ liệu dưới dạng B+ Tree, giảm độ phức tạp tìm kiếm từ $O(n)$ 
+  xuống $O(\log n)$. Nhược điểm: Làm chậm các thao tác ghi (INSERT, UPDATE, DELETE) vì 
+  phải cập nhật lại cây; phình to dung lượng ổ đĩa.
+
+- Câu hỏi 2: Có index rồi nhưng EXPLAIN vẫn cho Seq Scan — vì sao?
+  Trả lời: Do Query Planner tính toán thấy chi phí quét tuần tự rẻ hơn. Nguyên nhân có 
+  thể vì: Bảng quá nhỏ, độ chọn lọc (Selectivity) kém (dữ liệu lọc ra chiếm tỷ lệ lớn 
+  trong bảng), hoặc câu truy vấn vi phạm quy tắc Leftmost Prefix.
+
+- Câu hỏi 3: Composite index (a, b) phục vụ được những truy vấn nào?
+  Trả lời: Phục vụ truy vấn lọc theo `a`, hoặc `a` kết hợp `b`. Truy vấn chỉ lọc theo 
+  `b` không sử dụng được index này vì vi phạm quy tắc tiền tố leftmost prefix.
+
+- Câu hỏi 4: Index thừa (over-indexing) gây hại gì, và làm sao phát hiện index "chết"?
+  Trả lời: Làm chậm tốc độ ghi dữ liệu và tốn tài nguyên ổ đĩa. Phát hiện bằng cách 
+  truy vấn bảng hệ thống `pg_stat_user_indexes`, xem cột `idx_scan` (số lần index được dùng). 
+  Nếu bằng 0, đó là index chết và nên xóa bỏ.
+
+- Câu hỏi 5: EXPLAIN và EXPLAIN ANALYZE khác nhau thế nào?
+  Trả lời: `EXPLAIN` chỉ đưa ra kế hoạch thực thi dự kiến và chi phí ước lượng dựa trên 
+  thống kê. `EXPLAIN ANALYZE` thực thi thật câu truy vấn trên DB và trả về thời gian chạy 
+  thực tế cùng plan thực tế.
+
+
+================================================================================
+II. TỔNG KẾT NHỮNG KIẾN THỨC CẦN NẮM VỮNG (.NET CHUYÊN SÂU)
+================================================================================
+
+Sau bài học này, một lập trình viên .NET cần nắm vững các kỹ thuật tối ưu hóa sau:
+
+1. THỰC THI EXPLAIN ANALYZE TRONG EF CORE
+- EF Core mặc định dịch LINQ sang SQL và thực thi ẩn. Để phân tích hiệu năng của 
+  câu truy vấn chậm trong C#, ta có hai cách:
+  * Cách 1: Log câu lệnh SQL do EF Core sinh ra, sau đó chạy thủ công lệnh 
+    `EXPLAIN ANALYZE <câu_lệnh_SQL>` trên công cụ quản trị (pgAdmin/DBeaver).
+  * Cách 2: Gọi trực tiếp thông qua ADO.NET Connection của DbContext như trong ví dụ 
+    `ExplainQueryAsync`. Lưu ý: Không bọc `DbConnection` trong khối `using` nếu 
+    muốn giữ kết nối tiếp tục phục vụ các tác vụ khác của DbContext.
+
+2. CẠM BẪY TRANSACTIONS VÀ CONNECTION POOL KHI THAY ĐỔI CẤU HÌNH SESSION
+- Lệnh `SET enable_indexscan = OFF` chỉ có hiệu lực trên phiên kết nối hiện tại 
+  (Session-level). 
+- EF Core sử dụng Connection Pooling (tái sử dụng các kết nối vật lý). Nếu bạn chạy 
+  lệnh `SET` tắt index scan mà không khôi phục lại (`ON`) ở khối `finally`, kết nối 
+  đó khi được trả về pool và cấp phát cho request khác sẽ mang theo cấu hình tắt index, 
+  gây sụt giảm hiệu năng nghiêm trọng cho toàn bộ ứng dụng một cách ngẫu nhiên.
+- Luôn bọc các câu lệnh thay đổi cấu hình phiên kết nối trong cấu trúc `try-finally` 
+  hoặc sử dụng một Transaction rõ ràng để cô lập hành vi.
+
+3. SỬ DỤNG FROMSQLRAW VÀ TRÁNH LỖI SQL INJECTION
+- Khi thực thi các câu lệnh SQL tùy biến hoặc gọi store procedure bằng `FromSqlRaw` 
+  trong EF Core:
+  * Tránh nối chuỗi trực tiếp: `FromSqlRaw("SELECT * FROM products WHERE category = '" + category + "'")` 
+    vì sẽ tạo lỗ hổng bảo mật SQL Injection nguy hiểm.
+  * Hãy luôn truyền tham số dưới dạng Parameterized Query: 
+    `FromSqlRaw("SELECT * FROM products WHERE category = {0}", category)` 
+    hoặc dùng `FromSqlInterpolated`. EF Core sẽ tự động tham số hóa để bảo vệ an toàn.
+
+4. CHỈ SỐ STATS VÀ MIGRATIONS TRONG .NET
+- Đừng quên khai báo chỉ số trực tiếp trong code C# bằng Fluent API ở DbContext. 
+  Việc này giúp công cụ Entity Framework Core CLI tự động phát hiện và sinh các file 
+  Migration chứa câu lệnh SQL `CREATE INDEX` chính xác cho database.
+- Sử dụng `HasDatabaseName` để đặt tên tường minh cho index giúp bạn dễ dàng đối chiếu 
+  khi đọc báo cáo thống kê từ bảng hệ thống `pg_stat_user_indexes`.
+================================================================================

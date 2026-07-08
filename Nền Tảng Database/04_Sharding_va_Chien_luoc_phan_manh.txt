@@ -1,0 +1,360 @@
+================================================================================
+SHARDING VÀ CHIẾN LƯỢC PHÂN MẢNH DỮ LIỆU (.NET VERSION)
+================================================================================
+
+Phân chia dữ liệu theo chiều ngang bằng shard key (hashed userId) — hiểu vì sao một 
+shard key tốt cho phân bố chunk đều, phân biệt targeted query trúng đúng một shard 
+với scatter-gather fan-out tới mọi shard, và vai trò định tuyến của router.
+
+--------------------------------------------------------------------------------
+I. NỘI DUNG BÀI HỌC
+--------------------------------------------------------------------------------
+
+1. LỜI MỞ ĐẦU
+"Một bảng users đã phình tới 2 tỷ dòng, một máy không còn chứa nổi index trong RAM 
+— em scale thế nào?" — một Senior Engineer hỏi trong buổi phỏng vấn. Một 
+Mid-level Developer đáp: "Em sẽ thêm read replica để chia tải đọc." Câu trả lời 
+thiếu chiều sâu: replica nhân toàn bộ dataset lên mỗi máy, nên dữ liệu vẫn không 
+vừa một node và write vẫn dồn về một primary duy nhất. Vấn đề ở đây không phải 
+nhân bản mà là chia nhỏ dữ liệu theo chiều ngang (horizontal partitioning / 
+sharding) — mỗi shard chỉ giữ một tập con, và chìa khoá quyết định mọi thứ là 
+shard key.
+
+Bài học triển khai một user service bằng C#/ASP.NET Core nối tới một MongoDB 
+sharded cluster (2 shard + config server + mongos router) qua Docker Compose:
+- Phần 2.1: thực hành seed 10000 user, rồi gọi vài endpoint để quan sát sự khác biệt 
+  giữa targeted query (trúng đúng một shard nhờ shard key) và scatter-gather 
+  (fan-out tới mọi shard), đo phân bố chunk per-shard và đọc execution plan.
+- Phần 2.2: lý thuyết đào sâu vì sao một shard key tốt cho phân bố đều và vì sao 
+  mongos định tuyến được, kèm các edge case điển hình.
+
+--------------------------------------------------------------------------------
+2. CÁC KHÁI NIỆM CỐT LÕI
+Bài tuân theo Thực hành dẫn dắt Lý thuyết. Học viên tự tay dựng cluster, seed data, 
+quan sát data rải ra hai shard và đọc explain plan, rồi quay lại phần lý thuyết để 
+đối chiếu định nghĩa với những kết quả thực nghiệm.
+
+2.1. THỰC HÀNH
+
+2.1.1. Chuẩn bị dữ liệu và môi trường
+- Mục đích: dựng MongoDB sharded cluster sau một mongos router để quan sát phân 
+  bố chunk, targeted query và scatter-gather query.
+- Source: StarCi-Academy/sd-2-database-fundamentals-3-sharding-strategies trên GitHub.
+  Docker Compose và code C# nằm trong thư mục 2-csharp.
+
+* Các bước thực hiện:
+# Bước 1: Clone repository về máy local
+git clone https://github.com/StarCi-Academy/sd-2-database-fundamentals-3-sharding-strategies.git
+
+# Bước 2: Vào thư mục chứa code của bài học
+cd sd-2-database-fundamentals-3-sharding-strategies/2-csharp
+
+
+2.1.2. Kiến trúc / thành phần
+MongoDB Sharded Cluster bao gồm các thành phần sau:
+- Mongos Router: Điểm truy cập duy nhất (Single Entry Point) cho API Client. Router 
+  sẽ đọc metadata từ Config Server để định tuyến truy vấn tới đúng Shard.
+- Config Server: Lưu trữ Metadata của Cluster (thông tin các shard, phạm vi chunk).
+- Shard 1 / Shard 2: Hai Data Shards chứa dữ liệu phân đoạn thực tế.
+- Backend (.NET API): Kết nối tới Mongos qua MongoDB .NET Driver.
+
+* Bảng phân bổ cổng và vai trò:
++---------------+-----------------+--------------------------------------------+
+| Thành phần    | Cổng (Port)     | Vai trò                                    |
++---------------+-----------------+--------------------------------------------+
+| Mongos Router | 27017           | Bộ định tuyến truy vấn, điểm truy cập duy nhất.|
+| Config Server | 27019           | Lưu trữ metadata của toàn cụm.             |
+| Shard 1       | 27018           | Chứa mảnh dữ liệu số 1.                    |
+| Shard 2       | 27028           | Chứa mảnh dữ liệu số 2.                    |
+| Backend API   | 3003            | API ghi/đọc user, chẩn đoán shard.         |
++---------------+-----------------+--------------------------------------------+
+
+Mô hình:
+                   |---> Config Server :27019 (Metadata)
+                   |
+Client ---> API ---> Mongos Router :27017
+                               |
+                        +------+------+
+                        |             |
+                        v             v
+                    Shard 1       Shard 2
+                    :27018        :27028
+
+
+2.1.3. Mã nguồn C# và cơ chế định tuyến
+Chúng ta phân tích cách C# thiết kế thực thể User, nạp dữ liệu và thực thi các 
+truy vấn quản trị (collStats, explain) thông qua driver của MongoDB.
+
+2.1.3.1. UserEntity.cs — Định nghĩa thực thể dữ liệu
+--------------------------------------------------
+using MongoDB.Bson;
+using MongoDB.Bson.Serialization.Attributes;
+
+namespace ShardingStrategies.Models
+{
+    public class UserEntity
+    {
+        [BsonId]
+        [BsonRepresentation(BsonType.ObjectId)]
+        [System.Text.Json.Serialization.JsonIgnore]
+        public string? Id { get; set; }
+
+        // Trường định danh Shard Key (sử dụng cơ chế hashed sharding)
+        [BsonElement("userId")]
+        public string UserId { get; set; } = null!;
+
+        [BsonElement("email")]
+        public string Email { get; set; } = null!;
+
+        [BsonElement("name")]
+        public string Name { get; set; } = null!;
+
+        [BsonElement("country")]
+        public string Country { get; set; } = null!;
+
+        [BsonElement("tier")]
+        public string Tier { get; set; } = "free";
+
+        [BsonElement("loginCount")]
+        public int LoginCount { get; set; }
+
+        [BsonElement("lastLoginAt")]
+        public DateTime LastLoginAt { get; set; }
+
+        [BsonElement("createdAt")]
+        public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    }
+}
+--------------------------------------------------
+
+
+2.1.3.2. UsersService.cs — Thực hiện ghi, tìm kiếm và chẩn đoán Shard
+Lớp Service chứa các endpoint định tuyến targeted query, scatter-gather query và 
+chẩn đoán thông số phân phối dữ liệu vật lý.
+
+--------------------------------------------------
+using MongoDB.Bson;
+using MongoDB.Driver;
+using ShardingStrategies.Models;
+
+namespace ShardingStrategies.Services
+{
+    public class UsersService
+    {
+        private readonly IMongoClient _client;
+        private readonly IMongoDatabase _database;
+        private readonly IMongoCollection<UserEntity> _usersCollection;
+
+        public UsersService(IMongoClient client)
+        {
+            _client = client;
+            _database = client.GetDatabase("app");
+            _usersCollection = _database.GetCollection<UserEntity>("users");
+        }
+
+        // 1. Targeted Point Query: Truy vấn theo Shard Key (userId)
+        // Mongos băm userId -> trỏ thẳng tới Shard chứa chunk tương ứng (SINGLE_SHARD).
+        public async Task<UserEntity?> FindByUserIdAsync(string userId)
+        {
+            var filter = Builders<UserEntity>.Filter.Eq(u => u.UserId, userId);
+            return await _usersCollection.Find(filter).FirstOrDefaultAsync();
+        }
+
+        // 2. Scatter-Gather Query: Lọc theo trường không phải Shard Key (country)
+        // Mongos phải broadcast (phát sóng) lệnh tìm tới toàn bộ các Shard rồi merge kết quả (SHARD_MERGE).
+        public async Task<List<UserEntity>> FindByCountryAsync(string country)
+        {
+            var filter = Builders<UserEntity>.Filter.Eq(u => u.Country, country);
+            return await _usersCollection.Find(filter).ToListAsync();
+        }
+
+        // Seed dữ liệu hàng loạt (10,000 users)
+        public async Task<object> SeedAsync(int count)
+        {
+            var rand = new Random();
+            var batchSize = 1000;
+            var inserted = 0;
+
+            for (int i = 0; i < count; i += batchSize)
+            {
+                int currentBatchSize = Math.Min(batchSize, count - i);
+                var batch = new List<UserEntity>(currentBatchSize);
+
+                for (int j = 0; j < currentBatchSize; j++)
+                {
+                    var suffix = Guid.NewGuid().ToString("n").Substring(0, 8);
+                    batch.Add(new UserEntity
+                    {
+                        UserId = $"user-{suffix}-{i + j}",
+                        Email = $"user.{suffix}@example.com",
+                        Name = $"User {suffix}",
+                        Country = Countries[rand.Next(Countries.Length)],
+                        Tier = Tiers[rand.Next(Tiers.Length)],
+                        LoginCount = rand.Next(500),
+                        LastLoginAt = DateTime.UtcNow.AddDays(-rand.Next(30)),
+                        CreatedAt = DateTime.UtcNow
+                    });
+                }
+
+                // IsOrdered = false giúp driver chèn dữ liệu không cần đợi tuần tự, tăng tốc ghi
+                await _usersCollection.InsertManyAsync(batch, new InsertManyOptions { IsOrdered = false });
+                inserted += currentBatchSize;
+            }
+            return new { inserted };
+        }
+
+        // Kiểm tra phân phối dữ liệu thực tế (per-shard distribution) qua collStats
+        public async Task<object> GetShardDistributionAsync()
+        {
+            var command = new BsonDocument("collStats", "users");
+            var stats = await _database.RunCommandAsync<BsonDocument>(command);
+
+            return new
+            {
+                ns = stats.GetValue("ns", "").ToString(),
+                sharded = stats.GetValue("sharded", false).AsBoolean,
+                count = stats.GetValue("count", 0L).ToInt64(),
+                size = stats.GetValue("size", 0L).ToInt64(),
+                nchunks = stats.GetValue("nchunks", 0).ToInt32(),
+                shards = BsonTypeMapper.MapToDotNetValue(stats.GetValue("shards", new BsonDocument()))
+            };
+        }
+
+        // Chạy lệnh Explain để đọc kế hoạch truy vấn (Query Execution Plan)
+        public async Task<object> ExplainQueryAsync(string field, string value)
+        {
+            var query = new BsonDocument
+            {
+                { "find", "users" },
+                { "filter", new BsonDocument(field, value) }
+            };
+            var explainCmd = new BsonDocument
+            {
+                { "explain", query },
+                { "verbosity", "executionStats" }
+            };
+            var explanation = await _database.RunCommandAsync<BsonDocument>(explainCmd);
+            return BsonTypeMapper.MapToDotNetValue(explanation);
+        }
+    }
+}
+--------------------------------------------------
+
+
+2.1.4. Khởi chạy & Kiểm thử
+1.  **Khởi chạy cụm Sharded Cluster:**
+    `docker compose up -d --build`
+2.  **Seed 10,000 người dùng:**
+    `Invoke-RestMethod -Method Post -Uri "http://localhost:3003/api/seed/10000"`
+3.  **Kiểm tra phân bổ tài nguyên trên các Shard:**
+    `Invoke-RestMethod -Uri "http://localhost:3003/api/shards/distribution"`
+    (Bạn sẽ thấy số lượng document và chunk được phân bổ cực kỳ cân bằng giữa Shard 1 và Shard 2).
+4.  **Chạy giải thích (Explain) cho Targeted Query (tìm theo userId):**
+    `Invoke-RestMethod -Uri "http://localhost:3003/api/shards/explain?field=userId&value=user-xxxx"`
+    (Đọc phần `queryPlanner` -> Thấy stage `SINGLE_SHARD`, chỉ truy cập 1 shard duy nhất).
+5.  **Chạy giải thích cho Scatter-Gather Query (tìm theo country):**
+    `Invoke-RestMethod -Uri "http://localhost:3003/api/shards/explain?field=country&value=VN"`
+    (Đọc phần `queryPlanner` -> Thấy stage `SHARD_MERGE`, phải quét tất cả các shard).
+
+
+2.1.5. Dọn tài nguyên
+docker compose down -v
+
+--------------------------------------------------------------------------------
+2.2. LÝ THUYẾT CHUYÊN SÂU
+--------------------------------------------------------------------------------
+
+2.2.1. Bản chất
+Sharding là kỹ thuật phân vùng cơ sở dữ liệu theo chiều ngang (Horizontal Partitioning). 
+Dữ liệu của một bảng/collection được chia thành các mảnh nhỏ (Shards) lưu trữ trên 
+nhiều máy chủ vật lý độc lập nhằm vượt qua giới hạn về năng lực lưu trữ và ghi (Write) 
+của một thiết bị đơn lẻ.
+
+1.  **Cơ chế định tuyến của Mongos Router:**
+    - Mongos không lưu trữ dữ liệu. Nó đóng vai trò "chỉ đường".
+    - Khi khởi động, Mongos tải toàn bộ cấu hình chunk (Metadata) từ Config Server lên RAM.
+    - Bản đồ chunk định nghĩa: "Các hash key từ khoảng A đến B nằm ở Shard 1, từ B đến C 
+      nằm ở Shard 2".
+    - Khi nhận được query, Mongos đối chiếu điều kiện lọc (Filter) với bản đồ chunk 
+      để ra quyết định gửi lệnh đi đâu.
+
+2.  **Hashed Sharding Key vs Range Sharding Key:**
+    - **Hashed Sharding (Bài học sử dụng):** Giá trị của Shard Key được đi qua hàm băm 
+      (MD5/MurmurHash) trước khi lưu.
+      * *Ưu điểm:* Phân bổ dữ liệu cực kỳ đều. Tránh được hiện tượng "Hot Shard" 
+        (dồn toàn bộ lượt ghi mới vào một máy) khi khóa tăng đơn điệu (như ID tự tăng, Timestamp).
+      * *Nhược điểm:* Phá vỡ tính tuần tự dữ liệu. Range Query (truy vấn khoảng) trên 
+        Shard Key sẽ trở thành Scatter-Gather.
+    - **Range Sharding:** Dữ liệu được chia theo dải giá trị liên tiếp (ví dụ: A-D vào Shard 1, 
+      E-H vào Shard 2).
+      * *Ưu điểm:* Tối ưu range query trên Shard Key.
+      * *Nhược điểm:* Dễ bị nghẽn ghi tại Shard cuối cùng nếu dữ liệu mới luôn có giá trị 
+        lớn hơn (ví dụ: đơn hàng mới có thời gian tăng dần).
+
+3.  **Targeted Query vs Scatter-Gather Query:**
+    - **Targeted Query (Truy vấn đích):** Query chứa điều kiện lọc khớp với Shard Key. 
+      Router biết chính xác Shard chứa bản ghi và gửi câu truy vấn tới duy nhất node đó. 
+      Chi phí tài nguyên $O(1)$.
+    - **Scatter-Gather (Truy vấn phân tán):** Query lọc theo các trường không phải Shard Key. 
+      Router buộc phải gửi (Broadcast) câu truy vấn tới tất cả các Shards, đợi toàn bộ 
+      phản hồi, thực hiện gộp và sắp xếp lại kết quả (Merge & Sort) rồi mới trả về Client. 
+      Chi phí cực kỳ lớn, không thể scale khi hệ thống phình to lên hàng trăm Shards.
+
+--------------------------------------------------------------------------------
+3. TỔNG KẾT & CÁC CÂU HỎI PHỎNG VẤN THƯỜNG GẶP
+--------------------------------------------------------------------------------
+
+- Câu hỏi 1: Vì sao thêm Read Replica không giải quyết được vấn đề dung lượng đĩa cứng bị đầy?
+  Trả lời: Read Replica là bản sao nhân bản 100% dữ liệu từ Primary. Mỗi replica đều 
+  phải lưu trữ toàn bộ dataset của hệ thống. Do đó, nếu dung lượng đĩa cứng của một 
+  máy bị tràn, thêm replica không giải quyết được; ta bắt buộc phải sử dụng Sharding 
+  để phân mảnh và chia nhỏ dữ liệu ra các máy khác nhau.
+
+- Câu hỏi 2: Sự khác biệt giữa SINGLE_SHARD và SHARD_MERGE trong execution plan là gì?
+  Trả lời: `SINGLE_SHARD` đại diện cho Targeted Query, chỉ chạm tới 1 shard duy nhất 
+  chứa dữ liệu. `SHARD_MERGE` đại diện cho Scatter-Gather Query, router phải broadcast 
+  tới mọi shard để tìm và gộp dữ liệu, tiêu tốn CPU/mạng và cản trở khả năng scale ngang.
+
+- Câu hỏi 3: Tiêu chí lựa chọn một Shard Key tốt?
+  Trả lời: Một Shard Key tốt cần 3 yếu tố:
+  * Cardinality cao (Độ đa dạng lớn - nhiều giá trị phân biệt như userId, không chọn 
+    giới tính hay quốc gia).
+  * Frequency thấp (Tần suất xuất hiện đồng đều, không có giá trị nào chiếm đa số).
+  * Monotonicity thấp (Không tăng/giảm đơn điệu để tránh hot shard ghi, hoặc nếu có 
+    thì dùng hashed key).
+
+- Câu hỏi 4: Jumbo Chunk là gì?
+  Trả lời: Là một chunk dữ liệu vượt quá kích thước quy định (thường là 64MB) nhưng 
+  database không thể phân tách (split) được nữa. Lý do là toàn bộ các document trong 
+  chunk đó đều có chung một giá trị Shard Key (ví dụ: Shard Key có Frequency quá cao như 
+  `status = 'active'`). Balancer sẽ không thể di chuyển Jumbo Chunk sang các shard khác, 
+  gây mất cân bằng hệ thống.
+
+
+================================================================================
+II. TỔNG KẾT NHỮNG KIẾN THỨC CẦN NẮM VỮNG (.NET CHUYÊN SÂU)
+================================================================================
+
+1. CHẠY TRỰC TIẾP CÁC LỆNH QUẢN TRỊ TRONG MONGODB .NET DRIVER
+- Driver của .NET cung cấp cơ chế strongly typed cho các câu lệnh CRUD, nhưng đối với 
+  các câu lệnh chẩn đoán hệ thống (như `collStats` hay `explain`), chúng ta sử dụng 
+  phương thức `RunCommandAsync<BsonDocument>` của `IMongoDatabase`.
+- Bọc câu lệnh dưới dạng `BsonDocument` để gửi trực tiếp tới router, ví dụ: 
+  `new BsonDocument("collStats", "users")`.
+
+2. ÁNH XẠ DỮ LIỆU BSON ĐỘNG QUA BSONTYPEMAPPER
+- Kết quả trả về của các lệnh hệ thống từ MongoDB là các Bson Document lồng nhau phức tạp. 
+- Để trả về JSON chuẩn cho client ở Web API mà không gặp lỗi giải tuần tự (serialization), 
+  hãy sử dụng `BsonTypeMapper.MapToDotNetValue(bsonValue)`. 
+- Hàm này tự động chuyển đổi các kiểu dữ liệu nội bộ của MongoDB (như ObjectId, BsonDateTime) 
+  sang các kiểu dữ liệu chuẩn của .NET (string, DateTime, Dictionary).
+
+3. CHÚ Ý LUỒNG GHI: ISORDERED = FALSE TRONG BULK INSERT
+- Khi thực hiện ghi hàng loạt (như trong hàm `SeedAsync` chèn 1,000 bản ghi mỗi lô):
+  * Mặc định MongoDB sẽ ghi tuần tự từng bản ghi (Ordered = true). Nếu bản ghi thứ 3 
+    bị lỗi, quá trình ghi lô sẽ dừng lại ngay lập tức.
+  * Thiết lập `InsertManyOptions { IsOrdered = false }` trong C# giúp MongoDB .NET Driver 
+    chia lô và gửi đồng thời xuống các shard song song (Parallel Writes), mang lại 
+    băng thông ghi vượt trội và bỏ qua lỗi cục bộ của một bản ghi để tiếp tục ghi các 
+    bản ghi khác.
+================================================================================

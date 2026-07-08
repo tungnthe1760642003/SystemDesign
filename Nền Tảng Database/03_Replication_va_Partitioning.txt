@@ -1,0 +1,460 @@
+================================================================================
+REPLICATION VÀ PARTITIONING: NHÂN RỘNG ĐỌC/GHI (.NET VERSION)
+================================================================================
+
+Streaming replication sao chép dữ liệu từ primary sang replica để tách đường write 
+(vào primary) khỏi đường read (từ replica) — đánh đổi bằng replication lag đo 
+được theo LSN. Table partitioning chia một bảng lớn thành nhiều phân vùng theo 
+range của một cột (ví dụ created_at) để giữ truy vấn nhanh khi dữ liệu phình to.
+
+--------------------------------------------------------------------------------
+I. NỘI DUNG BÀI HỌC
+--------------------------------------------------------------------------------
+
+1. LỜI MỞ ĐẦU
+"Lượng đọc đơn hàng tăng gấp 50 lần sau một chiến dịch sale — em scale tầng database 
+thế nào mà không sập?" — một Senior Engineer đặt câu hỏi khi phỏng vấn. Một 
+Mid-level Developer đáp: "Em sẽ nâng cấu hình máy chủ database lên RAM và CPU lớn hơn." 
+Câu trả lời thiếu chiều sâu: scale-up (vertical) có trần phần cứng và vẫn là một 
+điểm chết duy nhất (SPOF); khi đọc và ghi cùng dồn vào một instance, mọi truy vấn 
+báo cáo nặng sẽ tranh tài nguyên với luồng ghi giao dịch — vấn đề nằm ở kiến trúc 
+dữ liệu, không phải ở cấu hình máy.
+
+Bài học triển khai một order service bằng C#/ASP.NET Core với EF Core tách thành hai 
+DbContext — một context ghi vào PostgreSQL primary, một context đọc từ replica — 
+chạy bằng Docker Compose:
+- Phần 2.1: thực hành dựng cụm primary + replica với Streaming Replication và bảng 
+  orders phân vùng theo RANGE(created_at), rồi gọi vài endpoint để quan sát 
+  read/write split, đo replication lag bằng LSN và liệt kê các partition.
+- Phần 2.2: lý thuyết hệ thống hoá bản chất của replication và partitioning — WAL 
+  streaming, eventual consistency, partition pruning — kèm các edge case điển hình 
+  ở quy mô lớn.
+
+--------------------------------------------------------------------------------
+2. CÁC KHÁI NIỆM CỐT LÕI
+Bài tuân theo Thực hành dẫn dắt Lý thuyết. Học viên tự tay dựng cụm primary/replica, 
+quan sát dữ liệu ghi ở primary chảy sang replica và cách PostgreSQL chia bảng thành 
+nhiều partition, rồi quay lại phần lý thuyết để đối chiếu định nghĩa với những kết 
+quả thực nghiệm.
+
+2.1. THỰC HÀNH
+
+2.1.1. Chuẩn bị dữ liệu và môi trường
+- Mục đích: dựng cụm PostgreSQL primary + replica (streaming replication) với bảng 
+  orders phân vùng theo thời gian, đặt sau một order service ASP.NET Core đọc/ghi 
+  tách biệt để quan sát read/write split, replication lag và partition.
+- Source: StarCi-Academy/sd-2-database-fundamentals-2-replication-and-partitioning 
+  trên GitHub. Code C# nằm trong thư mục 2-csharp.
+
+* Các bước thực hiện:
+# Bước 1: Clone repository về máy local
+git clone https://github.com/StarCi-Academy/sd-2-database-fundamentals-2-replication-and-partitioning.git
+
+# Bước 2: Vào thư mục chứa code của bài học
+cd sd-2-database-fundamentals-2-replication-and-partitioning/2-csharp
+
+
+2.1.2. Kiến trúc / thành phần
+- PostgreSQL Primary: node ghi chính (Write Node) — nhận lệnh ghi rồi stream WAL 
+  sang replica.
+- PostgreSQL Replica: node đọc phụ (Read Node) — nhận WAL rồi replay dữ liệu, 
+  phục vụ truy vấn đọc.
+- Order Service (ASP.NET Core Web API): dịch vụ kết nối đồng thời với cả hai node 
+  thông qua 2 DbContext riêng biệt.
+
+* Bảng phân bổ cổng và vai trò:
++-------------+-----------------+----------------------------------------------+
+| Thành phần  | Cổng (Port)     | Vai trò                                      |
++-------------+-----------------+----------------------------------------------+
+| Backend API | 3002            | API: ghi -> primary, đọc -> replica, đo lag. |
+| Primary DB  | 5432            | Node Master nhận ghi (POST), stream WAL.     |
+| Replica DB  | 5433 (Host port)| Node Slave nhận WAL, phục vụ đọc (GET).      |
++-------------+-----------------+----------------------------------------------+
+
+Mô hình:
+                   |---> WriteDbContext ---> PostgreSQL Primary :5432 (Write)
+Client ---> API :3002                                    |
+                   |                               [WAL Streaming]
+                   |                                     v
+                   |---> ReadDbContext  ---> PostgreSQL Replica :5433 (Read)
+
+
+2.1.3. Chi tiết Cấu hình Docker
+Cụm PostgreSQL Primary và Replica được liên kết và thiết lập Replication thông 
+qua file Docker Compose dưới đây:
+
+* FILE: compose.yaml (Trích đoạn cấu hình Database)
+-----------------------------------------------------------------------------
+services:
+  # 1. Node Primary (Master)
+  primary:
+    image: postgres:16-alpine
+    container_name: pg-primary
+    environment:
+      POSTGRES_DB: orders_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: Cuong123_A
+    ports:
+      - "5432:5432"
+    volumes:
+      - primary_data:/var/lib/postgresql/data
+      - ../.sql/init-primary.sql:/docker-entrypoint-initdb.d/01-init.sql
+      - ../.sql/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql
+      - ../.sql/pg_hba.conf:/etc/pg_hba.conf
+    # Cấu hình mức ghi nhật ký WAL level là replica và số luồng stream tối đa
+    command: >
+      postgres
+        -c wal_level=replica
+        -c max_wal_senders=3
+        -c max_replication_slots=3
+        -c hot_standby=on
+        -c hba_file=/etc/pg_hba.conf
+        -c listen_addresses='*'
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d orders_db"]
+      interval: 5s
+      retries: 10
+
+  # 2. Node Replica (Standby)
+  replica:
+    image: postgres:16-alpine
+    container_name: pg-replica
+    environment:
+      PGUSER: replicator
+      PGPASSWORD: replicator_pass
+    ports:
+      - "5433:5432"
+    volumes:
+      - replica_data:/var/lib/postgresql/data
+    depends_on:
+      primary:
+        condition: service_healthy
+    # Tự động backup từ primary bằng pg_basebackup và tạo file standby.signal lúc khởi động
+    entrypoint: |
+      bash -c "
+      if [ ! -f /var/lib/postgresql/data/PG_VERSION ]; then
+        until pg_basebackup -h primary -p 5432 -U replicator -D /var/lib/postgresql/data -Fp -Xs -P -R
+        do
+          sleep 2
+        done
+        touch /var/lib/postgresql/data/standby.signal
+        chown -R postgres:postgres /var/lib/postgresql/data
+      fi
+      exec docker-entrypoint.sh postgres -c hot_standby=on
+      "
+-----------------------------------------------------------------------------
+
+
+2.1.4. Thiết lập C# và EF Core
+Chúng ta chia ranh giới Đọc/Ghi thông qua 2 DbContext riêng biệt, liên kết với 
+2 Connection String khác nhau.
+
+2.1.4.1. DbContexts.cs — Định nghĩa hai DbContext
+--------------------------------------------------
+using Microsoft.EntityFrameworkCore;
+using ReplicationPartitioning.Models;
+
+namespace ReplicationPartitioning.Data
+{
+    // WriteDbContext dùng kết nối PostgreSQL Primary
+    public class WriteDbContext : DbContext
+    {
+        public WriteDbContext(DbContextOptions<WriteDbContext> options) : base(options) {}
+        public DbSet<OrderEntity> Orders => Set<OrderEntity>();
+    }
+
+    // ReadDbContext dùng kết nối PostgreSQL Replica
+    public class ReadDbContext : DbContext
+    {
+        public ReadDbContext(DbContextOptions<ReadDbContext> options) : base(options) {}
+        public DbSet<OrderEntity> Orders => Set<OrderEntity>();
+    }
+}
+--------------------------------------------------
+
+
+2.1.4.2. Program.cs — Ánh xạ Enum và đăng ký DbContexts
+PostgreSQL định nghĩa kiểu dữ liệu ENUM `orders_status_enum`. Để EF Core có thể 
+đồng bộ kiểu này một cách trơn tru, chúng ta phải khai báo map enum với Npgsql.
+
+--------------------------------------------------
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using ReplicationPartitioning.Data;
+using ReplicationPartitioning.Models;
+using ReplicationPartitioning.Services;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// 1. Cấu hình Connection String
+var pgDb = Environment.GetEnvironmentVariable("POSTGRES_DB") ?? "orders_db";
+var pgUser = Environment.GetEnvironmentVariable("POSTGRES_USER") ?? "postgres";
+var pgPass = Environment.GetEnvironmentVariable("POSTGRES_PASSWORD") ?? "Cuong123_A";
+
+// Connection String trỏ tới Primary (Port 5432)
+var pgMasterHost = Environment.GetEnvironmentVariable("POSTGRES_MASTER_HOST") ?? "localhost";
+var pgMasterPort = Environment.GetEnvironmentVariable("POSTGRES_MASTER_PORT") ?? "5432";
+var pgMasterConnString = $"Host={pgMasterHost};Port={pgMasterPort};Database={pgDb};Username={pgUser};Password={pgPass};Include Error Detail=true";
+
+// Connection String trỏ tới Replica (Port 5433)
+var pgReplicaHost = Environment.GetEnvironmentVariable("POSTGRES_REPLICA_HOST") ?? "localhost";
+var pgReplicaPort = Environment.GetEnvironmentVariable("POSTGRES_REPLICA_PORT") ?? "5433";
+var pgReplicaConnString = $"Host={pgReplicaHost};Port={pgReplicaPort};Database={pgDb};Username={pgUser};Password={pgPass};Include Error Detail=true";
+
+// 2. Map kiểu enum của Postgres sang enum C# thông qua NpgsqlDataSource
+var masterDsBuilder = new NpgsqlDataSourceBuilder(pgMasterConnString);
+masterDsBuilder.MapEnum<OrderStatus>("orders_status_enum");
+var masterDataSource = masterDsBuilder.Build();
+
+builder.Services.AddDbContext<WriteDbContext>(options =>
+    options.UseNpgsql(masterDataSource));
+
+var replicaDsBuilder = new NpgsqlDataSourceBuilder(pgReplicaConnString);
+replicaDsBuilder.MapEnum<OrderStatus>("orders_status_enum");
+var replicaDataSource = replicaDsBuilder.Build();
+
+builder.Services.AddDbContext<ReadDbContext>(options =>
+    options.UseNpgsql(replicaDataSource));
+
+builder.Services.AddScoped<OrdersService>();
+builder.Services.AddControllers();
+
+var app = builder.Build();
+app.MapControllers();
+app.Run();
+--------------------------------------------------
+
+
+2.1.4.3. OrdersService.cs — Logic phân luồng ghi/đọc, đo lag LSN
+Dưới đây là mã nguồn C# thực hiện việc định tuyến truy vấn, đo độ trễ Replication 
+theo Byte (LSN) và truy vấn thông tin các phân vùng (Partitions).
+
+--------------------------------------------------
+using Microsoft.EntityFrameworkCore;
+using ReplicationPartitioning.Data;
+using ReplicationPartitioning.Models;
+using System.Data;
+
+namespace ReplicationPartitioning.Services
+{
+    public class OrdersService
+    {
+        private readonly WriteDbContext _writeContext;
+        private readonly ReadDbContext _readContext;
+
+        public OrdersService(WriteDbContext writeContext, ReadDbContext readContext)
+        {
+            _writeContext = writeContext;
+            _readContext = readContext;
+        }
+
+        // Lệnh ghi: Chỉ gọi qua WriteDbContext
+        public async Task<OrderEntity> CreateAsync(OrderEntity order)
+        {
+            order.Id = Guid.NewGuid();
+            if (order.CreatedAt == default)
+            {
+                order.CreatedAt = DateTime.UtcNow;
+            }
+            _writeContext.Orders.Add(order);
+            await _writeContext.SaveChangesAsync();
+            return order;
+        }
+
+        // Lệnh đọc: Chỉ gọi qua ReadDbContext (sử dụng thêm AsNoTracking để tối ưu tốc độ đọc)
+        public async Task<List<OrderEntity>> FindAllAsync()
+        {
+            return await _readContext.Orders
+                .AsNoTracking()
+                .OrderByDescending(o => o.CreatedAt)
+                .Take(100)
+                .ToListAsync();
+        }
+
+        // Đo độ trễ Replication (Replication Lag) bằng LSN
+        public async Task<List<Dictionary<string, object>>> GetReplicationStatusAsync()
+        {
+            var result = new List<Dictionary<string, object>>();
+            using (var conn = _writeContext.Database.GetDbConnection())
+            {
+                if (conn.State != ConnectionState.Open) await conn.OpenAsync();
+                using (var cmd = conn.CreateCommand())
+                {
+                    // Truy vấn hàm pg_wal_lsn_diff đo khoảng cách byte giữa sent_lsn (master đã gửi) và replay_lsn (replica đã đọc)
+                    cmd.CommandText = @"
+                        SELECT 
+                            client_addr::text, 
+                            state, 
+                            sent_lsn::text, 
+                            replay_lsn::text, 
+                            cast(pg_wal_lsn_diff(sent_lsn, replay_lsn) as text) AS replication_lag_bytes, 
+                            sync_state 
+                        FROM pg_stat_replication";
+                        
+                    using (var reader = await cmd.ExecuteReaderAsync())
+                    {
+                        while (await reader.ReadAsync())
+                        {
+                            result.Add(new Dictionary<string, object>
+                            {
+                                ["client_addr"] = reader.IsDBNull(0) ? "" : reader.GetString(0),
+                                ["state"] = reader.IsDBNull(1) ? "" : reader.GetString(1),
+                                ["sent_lsn"] = reader.IsDBNull(2) ? "" : reader.GetString(2),
+                                ["replay_lsn"] = reader.IsDBNull(3) ? "" : reader.GetString(3),
+                                ["replication_lag_bytes"] = reader.IsDBNull(4) ? "0" : reader.GetString(4),
+                                ["sync_state"] = reader.IsDBNull(5) ? "" : reader.GetString(5)
+                            });
+                        }
+                    }
+                }
+            }
+            return result;
+        }
+
+        // Truy vấn danh sách các Table Partitions thực tế từ PG Catalog
+        public async Task<List<Dictionary<string, object>>> GetPartitionInfoAsync()
+        {
+            var result = new List<Dictionary<string, object>>();
+            using (var conn = _writeContext.Database.GetDbConnection())
+            {
+                if (conn.State != ConnectionState.Open) await conn.OpenAsync();
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.CommandText = @"
+                        SELECT 
+                            parent.relname AS parent_table, 
+                            child.relname AS partition_name, 
+                            pg_get_expr(child.relpartbound, child.oid) AS partition_expression, 
+                            pg_size_pretty(pg_relation_size(child.oid)) AS partition_size 
+                        FROM pg_inherits 
+                        JOIN pg_class parent ON pg_inherits.inhparent = parent.oid 
+                        JOIN pg_class child ON pg_inherits.inhrelid = child.oid 
+                        WHERE parent.relname = 'orders' 
+                        ORDER BY child.relname";
+                        
+                    using (var reader = await cmd.ExecuteReaderAsync())
+                    {
+                        while (await reader.ReadAsync())
+                        {
+                            result.Add(new Dictionary<string, object>
+                            {
+                                ["parent_table"] = reader.GetString(0),
+                                ["partition_name"] = reader.GetString(1),
+                                ["partition_expression"] = reader.GetString(2),
+                                ["partition_size"] = reader.GetString(3)
+                            });
+                        }
+                    }
+                }
+            }
+            return result;
+        }
+    }
+}
+--------------------------------------------------
+
+
+2.1.5. Khởi chạy & Kiểm thử
+1.  **Dựng stack:** `docker compose up -d --build`
+2.  **Đo replication lag lúc chạy bình thường:**
+    `Invoke-RestMethod -Uri "http://localhost:3002/api/replication/status"`
+    (Bạn sẽ quan sát thấy `replication_lag_bytes` xấp xỉ `0` hoặc rất nhỏ).
+3.  **Tách xem thông tin các Partitions:**
+    `Invoke-RestMethod -Uri "http://localhost:3002/api/partitions"`
+    (Thấy danh sách `orders_2024_q1`..`orders_default` kèm dải ngày tương ứng).
+4.  **Giả lập lỗi mạng hoặc ngắt Replica (để lag tăng):**
+    `docker pause pg-replica`
+    Ghi dữ liệu liên tục lên Primary bằng lệnh POST.
+    `Invoke-RestMethod -Uri "http://localhost:3002/api/replication/status"`
+    (Lúc này `sent_lsn` vẫn tăng nhưng `replay_lsn` đứng yên. Báo cáo `replication_lag_bytes` tăng vọt).
+5.  **Khôi phục Replica:**
+    `docker unpause pg-replica`
+    (Đo lại trạng thái, lag nhanh chóng giảm về `0` nhờ cơ chế replay WAL tốc độ cao).
+
+
+2.1.6. Dọn tài nguyên
+docker compose down -v
+
+--------------------------------------------------------------------------------
+2.2. LÝ THUYẾT CHUYÊN SÂU
+--------------------------------------------------------------------------------
+
+2.2.1. Bản chất
+Bản chất của replication và partitioning là tách trục mở rộng (scaling axis) của dữ liệu: 
+nhân bản dữ liệu giúp tăng băng thông Đọc và chịu lỗi; phân mảnh dọc bảng giúp 
+giữ các physical index nhỏ để tăng tốc độ ghi và quét.
+
+1.  **Streaming Replication (Nhân bản luồng dữ liệu):**
+    - PostgreSQL Primary liên tục ghi nhật ký mọi thay đổi vật lý dưới dạng **Write-Ahead Log (WAL)**.
+    - WAL stream (chuỗi byte) được đẩy trực tiếp qua cổng mạng tới các Standby Replica.
+    - Replica ở chế độ **Hot Standby** liên tục replay (chạy lại) WAL để đồng bộ dữ liệu.
+    - **Replication Lag:** Độ trễ từ lúc Primary commit đến khi Replica cập nhật xong. 
+      Đo bằng LSN (Log Sequence Number) — địa chỉ byte duy nhất trong WAL. Sự chênh lệch 
+      giữa hai LSN (`pg_wal_lsn_diff`) chính là dung lượng dữ liệu đang bị trễ.
+    - **Eventual Consistency:** Dữ liệu cuối cùng sẽ nhất quán trên các node, nhưng 
+      tại một thời điểm ngẫu nhiên, đọc từ replica có thể gặp dữ liệu cũ (Stale Read).
+
+2.  **Table Partitioning (Phân vùng bảng):**
+    - Thay vì lưu một bảng khổng lồ 1 tỷ dòng, database chia nhỏ thành các bảng vật lý 
+      (Partition tables) độc lập dựa trên giá trị của khóa phân vùng (ví dụ: `created_at`).
+    - **Partition Pruning:** Khi thực thi truy vấn có điều kiện lọc ngày (ví dụ: 
+      `WHERE created_at = '2024-02-15'`), Query Planner sẽ thông minh bỏ qua 
+      (prune) toàn bộ các partition khác (`orders_2024_q2`..`q4`), chỉ quét đúng 
+      bảng `orders_2024_q1`.
+    - Tiết kiệm dung lượng RAM tải index, giảm thiểu I/O đọc đĩa đáng kể.
+
+--------------------------------------------------------------------------------
+3. TỔNG KẾT & CÁC CÂU HỎI PHỎNG VẤN THƯỜNG GẶP
+--------------------------------------------------------------------------------
+
+- Câu hỏi 1: Đọc từ replica có thể bị trả về dữ liệu cũ (stale read) không? Giải quyết thế nào?
+  Trả lời: Có, do replication bất đồng bộ có độ trễ (replication lag). Để giải quyết 
+  cho các luồng nghiệp vụ cần độ chính xác tức thì (ví dụ: màn hình xác nhận đơn hàng 
+  ngay sau khi đặt), ta phải định tuyến truy vấn đọc đó về thẳng Primary (`WriteDbContext`), 
+  chỉ dùng Replica (`ReadDbContext`) cho các luồng chấp nhận độ trễ (báo cáo, thống kê).
+
+- Câu hỏi 2: Tại sao PRIMARY KEY của bảng orders phân vùng bắt buộc phải bao gồm cả cột created_at?
+  Trả lời: PostgreSQL phân vùng dữ liệu vật lý dựa trên giá trị cột khóa phân vùng. 
+  Để đảm bảo tính độc nhất (Unique) trên toàn bộ các partition con mà không cần 
+  phải quét chéo giữa các bảng vật lý (gây sụt giảm hiệu năng cực nặng), cột khóa 
+  phân vùng bắt buộc phải là một phần của PRIMARY KEY hoặc UNIQUE KEY.
+
+- Câu hỏi 3: Cạm bẫy của default partition là gì?
+  Trả lời: Nếu ta quên không tạo trước các partition cho tương lai (ví dụ năm 2025), 
+  toàn bộ dữ liệu mới sẽ tự động đổ dồn vào `orders_default`. Lâu ngày, partition 
+  mặc định này sẽ phình to ra và triệt tiêu hoàn toàn lợi ích của Partition Pruning.
+
+- Câu hỏi 4: Khác biệt giữa replication đồng bộ (sync) và bất đồng bộ (async) là gì?
+  Trả lời: Async primary commit ngay lập tức không cần chờ replica nhận WAL (tốc độ ghi 
+  nhanh, nhưng có nguy cơ mất dữ liệu nếu primary sập trước khi truyền WAL đi). Sync 
+  primary phải đợi ít nhất một replica xác nhận đã nhận/ghi WAL rồi mới trả kết quả 
+  thành công cho Client (bảo vệ an toàn dữ liệu, đọc không bị lag, nhưng làm tăng độ trễ 
+  của tác vụ ghi).
+
+
+================================================================================
+II. TỔNG KẾT NHỮNG KIẾN THỨC CẦN NẮM VỮNG (.NET CHUYÊN SÂU)
+================================================================================
+
+1. TỐI ƯU HÓA EF CORE CHO REPLICA READS: ASNOTRACKING()
+- Khi đọc dữ liệu từ `ReadDbContext` (Replica), mục đích duy nhất là hiển thị hoặc 
+  thực hiện tính toán báo cáo, hoàn toàn không có nhu cầu sửa đổi dữ liệu rồi lưu lại.
+- Luôn sử dụng `.AsNoTracking()` trong các câu lệnh LINQ đọc. Nó giúp tắt hoàn toàn 
+  Change Tracker của EF Core, giảm thiểu tối đa tài nguyên RAM cấp phát cho các thực thể 
+  và tăng tốc độ giải tuần tự dữ liệu đáng kể.
+
+2. ĐỒNG BỘ KIỂU ENUM VẬT LÝ VỚI NPGSQL VÀ EF CORE
+- PostgreSQL hỗ trợ các kiểu Custom Enum rất mạnh (`orders_status_enum`). Tuy nhiên, 
+  mặc định EF Core sẽ gửi dữ liệu enum C# xuống DB dưới dạng số nguyên (integer). 
+  Việc này gây lỗi không tương thích kiểu dữ liệu vật lý ở DB.
+- Kỹ thuật tối ưu (từ Npgsql 7.0+): Sử dụng `NpgsqlDataSourceBuilder` để thực hiện 
+  đăng ký ánh xạ enum `MapEnum<OrderStatus>("orders_status_enum")` tại thời điểm 
+  Startup. Sau đó truyền `DataSource` này vào cấu hình DbContext.
+
+3. SỬ DỤNG CQRS ĐỂ TÁCH BIỆT RÕ RÀNG COMMAND VÀ QUERY
+- Nhằm tránh việc lập trình viên vô tình gọi nhầm `ReadDbContext` cho tác vụ ghi, 
+  hãy áp dụng mô hình kiến trúc CQRS (Command Query Responsibility Segregation).
+- Tạo ra hai cụm Service hoặc Handler riêng biệt:
+  * Command Handlers: Chỉ nhận `WriteDbContext` được inject để thực hiện ghi/sửa.
+  * Query Handlers: Chỉ nhận `ReadDbContext` để thực thi truy vấn đọc dữ liệu.
+================================================================================

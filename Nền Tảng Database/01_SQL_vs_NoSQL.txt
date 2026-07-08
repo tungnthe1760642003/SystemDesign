@@ -1,0 +1,573 @@
+================================================================================
+SQL VS NOSQL TRONG SYSTEM DESIGN (.NET VERSION)
+================================================================================
+
+Ở quy mô lớn, mỗi loại database phù hợp với một query shape khác nhau: point lookup, 
+range scan, aggregate hay filter. Bài học seed cùng một dataset product vào hai 
+engine rồi benchmark độ trễ thực tế để bạn ra quyết định chọn SQL hay NoSQL bằng 
+số đo chứ không phải phỏng đoán.
+
+--------------------------------------------------------------------------------
+I. NỘI DUNG BÀI HỌC
+--------------------------------------------------------------------------------
+
+1. LỜI MỞ ĐẦU
+"Khi nào em chọn SQL, khi nào chọn NoSQL?" — một Senior Engineer đặt câu hỏi khi 
+phỏng vấn. Một Mid-level Developer đáp: "SQL thì có ràng buộc và transaction, 
+NoSQL thì nhanh hơn và linh hoạt hơn nên em ưu tiên NoSQL." Câu trả lời thiếu 
+chiều sâu: "nhanh hơn" không phải là tính chất của database mà là tính chất của 
+một query shape cụ thể chạy trên một mô hình lưu trữ cụ thể. Cùng một dataset, 
+point lookup theo khoá có thể nhanh ở MongoDB, nhưng filter theo category đã đánh 
+index lại nhanh ở PostgreSQL — và điều ngược lại cũng xảy ra tuỳ schema. 
+Người trả lời như vậy đang đoán thay vì đo.
+
+Bài học triển khai một status so sánh SQL vs NoSQL bằng C#/.NET Core (Entity 
+Framework Core + MongoDB.Driver) chạy song song với 2 engine PostgreSQL và MongoDB 
+dưới sự hỗ trợ của Docker Compose, rồi gọi endpoint benchmark để đo độ trễ thật 
+của từng engine trên cùng một query:
+- Phần 2.1: thực hành dựng stack, seed dữ liệu và chạy 4 luồng quan sát.
+- Phần 2.2: lý thuyết hệ thống hoá nguyên tắc cốt lõi — query shape nào hợp engine 
+  nào — cùng các edge case khi đối chiếu hai mô hình lưu trữ.
+
+--------------------------------------------------------------------------------
+2. CÁC KHÁI NIỆM CỐT LÕI
+Bài tuân theo Thực hành dẫn dắt Lý thuyết. Học viên tự tay seed cùng dataset vào 
+hai engine, chạy benchmark, đọc con số sqlMs / nosqlMs thực nghiệm, rồi quay lại 
+phần lý thuyết để đối chiếu nguyên tắc với những gì vừa đo được.
+
+2.1. THỰC HÀNH
+
+2.1.1. Chuẩn bị dữ liệu và môi trường
+- Mục đích: dựng backend ASP.NET Core kết nối đồng thời PostgreSQL + MongoDB để 
+  seed cùng một tập dữ liệu (dataset) rồi so sánh tốc độ xử lý của từng loại.
+- Source: StarCi-Academy/sd-2-database-fundamentals-0-sql-vs-nosql trên GitHub; 
+  Docker Compose và code C# nằm trong thư mục 2-csharp.
+
+* Các bước thực hiện:
+# Bước 1: Clone repository về máy local
+git clone https://github.com/StarCi-Academy/sd-2-database-fundamentals-0-sql-vs-nosql.git
+
+# Bước 2: Vào thư mục chứa code của bài học
+cd sd-2-database-fundamentals-0-sql-vs-nosql/2-csharp
+
+
+2.1.2. Kiến trúc / thành phần
+- Backend (API Service): ứng dụng ASP.NET Core Web API kết nối đồng thời với cả 
+  hai Database engine:
+  * Kết nối PostgreSQL thông qua Entity Framework Core (kiểu quan hệ).
+  * Kết nối MongoDB thông qua MongoDB.Driver chính thức (kiểu document).
+- PostgreSQL (SQL): engine quan hệ, lưu dữ liệu ở bảng `products` có kiểu dữ liệu 
+  chặt chẽ và hỗ trợ JSONB cho metadata.
+- MongoDB (NoSQL): engine tài liệu, lưu cùng sản phẩm dưới dạng Collection BSON.
+
+* Bảng phân bổ cổng và vai trò:
++-------------+-----------------+----------------------------------------------+
+| Thành phần  | Cổng (Port)     | Vai trò                                      |
++-------------+-----------------+----------------------------------------------+
+| Backend API | 3000            | REST API so sánh, seed dữ liệu, CRUD.        |
+| PostgreSQL  | 5432            | Engine quan hệ - bảng products.              |
+| MongoDB     | 27017           | Engine tài liệu - collection products.       |
++-------------+-----------------+----------------------------------------------+
+
+Mô hình:
+                   |---> Entity Framework Core ---> PostgreSQL :5432
+Client ---> API :3000
+                   |---> MongoDB .NET Driver   ---> MongoDB :27017
+
+
+2.1.3. Chi tiết Cấu hình Docker & Liên kết mã nguồn C#
+Để hiểu rõ cách hệ thống kết nối và tương tác giữa mã nguồn C# và các dịch vụ database, 
+chúng ta nghiên cứu các file cấu hình Docker sau:
+
+* FILE: compose.yaml (Thiết lập 3 container trong mạng Docker nội bộ)
+-----------------------------------------------------------------------------
+name: 0-sql-vs-nosql
+
+services:
+  # 1. Container PostgreSQL
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: Cuong123_A
+      POSTGRES_DB: sql_nosql_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ../.sql/seed.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+    restart: unless-stopped
+
+  # 2. Container MongoDB
+  mongo:
+    image: mongo:7
+    container_name: mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    restart: unless-stopped
+
+  # 3. Container ASP.NET Core Backend
+  backend:
+    build:
+      context: ../2-csharp # Chỉ định build từ thư mục chứa code C#
+      dockerfile: Dockerfile
+    container_name: backend
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      # Truyền các tham số kết nối PostgreSQL
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: Cuong123_A
+      POSTGRES_DB: sql_nosql_db
+      # Truyền Connection String của MongoDB
+      MONGO_URI: mongodb://mongo:27017/sql_nosql_db
+    depends_on:
+      - postgres
+      - mongo
+    restart: unless-stopped
+
+volumes:
+  pg_data: {}
+  mongo_data: {}
+
+networks:
+  default:
+    name: 0-sql-vs-nosql
+-----------------------------------------------------------------------------
+
+* FILE: Dockerfile (Build ứng dụng .NET 8.0 qua 2 giai đoạn - Multi-stage)
+-----------------------------------------------------------------------------
+# Giai đoạn 1: Build source code bằng SDK
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS builder
+WORKDIR /app
+COPY 2-csharp.csproj ./
+RUN dotnet restore
+COPY . .
+RUN dotnet publish -c Release -o /out
+
+# Giai đoạn 2: Khởi chạy bằng runtime ASP.NET siêu nhẹ
+FROM mcr.microsoft.com/dotnet/aspnet:8.0
+WORKDIR /app
+COPY --from=builder /out ./
+EXPOSE 3000
+CMD ["dotnet", "2-csharp.dll"]
+-----------------------------------------------------------------------------
+
+
+2.1.4. Giải thích mã nguồn C# và cơ chế liên kết cấu hình
+Trọng tâm: cách C# ánh xạ dữ liệu và liên kết với các tham số cấu hình từ Docker Compose.
+
+2.1.4.1. Program.cs — Khởi tạo ứng dụng & Nạp cấu hình
+--------------------------------------------------
+using Microsoft.EntityFrameworkCore;
+using MongoDB.Driver;
+using SqlVsNosql.Data;
+using SqlVsNosql.Services;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// 1. Cấu hình cổng chạy ứng dụng từ biến PORT
+if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ASPNETCORE_URLS")))
+{
+    var port = Environment.GetEnvironmentVariable("PORT") ?? "3000";
+    builder.WebHost.UseUrls($"http://*:{port}");
+}
+
+// 2. Nạp cấu hình PostgreSQL và khởi tạo DbContext (đăng ký Scoped)
+var pgHost = Environment.GetEnvironmentVariable("POSTGRES_HOST") ?? "localhost";
+var pgPort = Environment.GetEnvironmentVariable("POSTGRES_PORT") ?? "5432";
+var pgDb = Environment.GetEnvironmentVariable("POSTGRES_DB") ?? "sql_nosql_db";
+var pgUser = Environment.GetEnvironmentVariable("POSTGRES_USER") ?? "postgres";
+var pgPass = Environment.GetEnvironmentVariable("POSTGRES_PASSWORD") ?? "Cuong123_A";
+var pgConnString = $"Host={pgHost};Port={pgPort};Database={pgDb};Username={pgUser};Password={pgPass};Include Error Detail=true";
+
+builder.Services.AddDbContext<SqlDbContext>(options =>
+    options.UseNpgsql(pgConnString));
+
+// 3. Nạp cấu hình MongoDB và khởi tạo IMongoClient (đăng ký dạng Singleton để dùng chung connection pool)
+var mongoUri = Environment.GetEnvironmentVariable("MONGO_URI") ?? "mongodb://localhost:27017/sql_nosql_db";
+builder.Services.AddSingleton<IMongoClient>(new MongoClient(mongoUri));
+
+// Đăng ký các dịch vụ nghiệp vụ
+builder.Services.AddScoped<SqlService>();
+builder.Services.AddScoped<NosqlService>();
+builder.Services.AddScoped<CompareService>();
+builder.Services.AddControllers();
+
+var app = builder.Build();
+
+// Tự động kiểm tra và khởi tạo Database SQL lúc Startup
+using (var scope = app.Services.CreateScope())
+{
+    var context = scope.ServiceProvider.GetRequiredService<SqlDbContext>();
+    context.Database.EnsureCreated(); // Đảm bảo bảng Products được tạo mà không cần chạy Migration thủ công
+}
+
+app.MapControllers();
+app.Run();
+--------------------------------------------------
+
+
+2.1.4.2. Định nghĩa các Thực thể dữ liệu (Models)
+* Bảng PostgreSQL: Sử dụng Entity Framework Core và dữ liệu động cột `metadata` (JSONB) 
+  được chuyển đổi qua `JsonDocument`.
+--------------------------------------------------
+// Models/ProductEntity.cs
+using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations.Schema;
+using System.Text.Json;
+
+namespace SqlVsNosql.Models
+{
+    [Table("products")]
+    public class ProductEntity
+    {
+        [Key]
+        [Column("id")]
+        public Guid Id { get; set; }
+
+        [Column("name")]
+        [MaxLength(255)]
+        public string Name { get; set; } = null!;
+
+        [Column("price", TypeName = "decimal(10,2)")]
+        public decimal Price { get; set; }
+
+        [Column("category")]
+        [MaxLength(100)]
+        public string Category { get; set; } = null!;
+
+        // JSONB trong Postgres map sang JsonDocument của .NET
+        [Column("metadata", TypeName = "jsonb")]
+        public JsonDocument? Metadata { get; set; }
+
+        [Column("created_at")]
+        public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    }
+}
+--------------------------------------------------
+
+* Collection MongoDB: Lưu trữ document BSON, thuộc tính động được ánh xạ sang `Dictionary`.
+--------------------------------------------------
+// Models/ProductDocument.cs
+using MongoDB.Bson;
+using MongoDB.Bson.Serialization.Attributes;
+
+namespace SqlVsNosql.Models
+{
+    public class ProductDocument
+    {
+        [BsonId]
+        [BsonRepresentation(BsonType.ObjectId)]
+        [System.Text.Json.Serialization.JsonPropertyName("_id")]
+        public string? Id { get; set; }
+
+        [BsonElement("name")]
+        public string Name { get; set; } = null!;
+
+        [BsonElement("price")]
+        public double Price { get; set; }
+
+        [BsonElement("category")]
+        public string Category { get; set; } = null!;
+
+        [BsonElement("metadata")]
+        public Dictionary<string, object>? Metadata { get; set; }
+
+        [BsonElement("createdAt")]
+        [BsonDateTimeOptions(Kind = DateTimeKind.Utc)]
+        public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    }
+}
+--------------------------------------------------
+
+
+2.1.4.3. Logic nghiệp vụ (Services)
+* Giao tiếp PostgreSQL (Cú pháp LINQ dịch ra câu lệnh SQL)
+--------------------------------------------------
+// Services/SqlService.cs
+using Microsoft.EntityFrameworkCore;
+using SqlVsNosql.Data;
+using SqlVsNosql.Models;
+using System.Text.Json;
+
+namespace SqlVsNosql.Services
+{
+    public class SqlService
+    {
+        private readonly SqlDbContext _context;
+        public SqlService(SqlDbContext context) => _context = context;
+
+        // Thêm hàng loạt (Bulk Insert)
+        public async Task CreateManyAsync(List<CreateProductDto> dtos)
+        {
+            var entities = dtos.Select(dto => new ProductEntity
+            {
+                Id = Guid.NewGuid(),
+                Name = dto.Name,
+                Price = (decimal)dto.Price,
+                Category = dto.Category,
+                Metadata = dto.Metadata != null ? JsonDocument.Parse(dto.Metadata.ToJsonString()) : null,
+                CreatedAt = DateTime.UtcNow
+            }).ToList();
+
+            _context.Products.AddRange(entities);
+            await _context.SaveChangesAsync();
+        }
+
+        // Lọc chính xác (Filter)
+        public async Task<List<ProductEntity>> FindByCategoryAsync(string category)
+        {
+            return await _context.Products
+                .Where(p => p.Category == category)
+                .OrderByDescending(p => p.CreatedAt)
+                .ToListAsync();
+        }
+
+        // Tìm kiếm gần đúng (Pattern Match)
+        public async Task<List<ProductEntity>> SearchAsync(string keyword)
+        {
+            return await _context.Products
+                .Where(p => EF.Functions.Like(p.Name, $"%{keyword}%"))
+                .OrderByDescending(p => p.CreatedAt)
+                .ToListAsync();
+        }
+
+        // Xoá sạch (Fast Delete)
+        public async Task DeleteAllAsync()
+        {
+            await _context.Products.ExecuteDeleteAsync(); // EF Core 7/8 chạy trực tiếp câu lệnh DELETE ở DB không cần kéo lên RAM
+        }
+    }
+}
+--------------------------------------------------
+
+* Giao tiếp MongoDB (Cú pháp MongoDB Driver)
+--------------------------------------------------
+// Services/NosqlService.cs
+using MongoDB.Bson;
+using MongoDB.Driver;
+using SqlVsNosql.Models;
+
+namespace SqlVsNosql.Services
+{
+    public class NosqlService
+    {
+        private readonly IMongoCollection<ProductDocument> _collection;
+
+        public NosqlService(IMongoClient mongoClient)
+        {
+            var database = mongoClient.GetDatabase("sql_nosql_db");
+            _collection = database.GetCollection<ProductDocument>("products");
+        }
+
+        // Xử lý dữ liệu JSON động: JsonElement (System.Text.Json) phải chuyển đổi sang 
+        // Bson-native CLR types để driver của MongoDB có thể serialize.
+        private static Dictionary<string, object>? ToMetadataDict(System.Text.Json.Nodes.JsonObject? metadata)
+        {
+            if (metadata == null) return null;
+            var bson = BsonDocument.Parse(metadata.ToJsonString());
+            var dict = new Dictionary<string, object>();
+            foreach (var element in bson)
+            {
+                dict[element.Name] = BsonTypeMapper.MapToDotNetValue(element.Value);
+            }
+            return dict;
+        }
+
+        public async Task CreateManyAsync(List<CreateProductDto> dtos)
+        {
+            var docs = dtos.Select(dto => new ProductDocument
+            {
+                Name = dto.Name,
+                Price = dto.Price,
+                Category = dto.Category,
+                Metadata = ToMetadataDict(dto.Metadata),
+                CreatedAt = DateTime.UtcNow
+            }).ToList();
+
+            if (docs.Count > 0)
+            {
+                await _collection.InsertManyAsync(docs);
+            }
+        }
+
+        public async Task<List<ProductDocument>> FindByCategoryAsync(string category)
+        {
+            return await _collection.Find(p => p.Category == category)
+                .SortByDescending(p => p.CreatedAt)
+                .ToListAsync();
+        }
+
+        public async Task<List<ProductDocument>> SearchAsync(string keyword)
+        {
+            var filter = Builders<ProductDocument>.Filter.Regex(p => p.Name, new BsonRegularExpression(keyword, "i"));
+            return await _collection.Find(filter)
+                .SortByDescending(p => p.CreatedAt)
+                .ToListAsync();
+        }
+
+        public async Task DeleteAllAsync()
+        {
+            await _collection.DeleteManyAsync(new BsonDocument());
+        }
+    }
+}
+--------------------------------------------------
+
+
+2.1.5. Khởi chạy & Kiểm thử
+1.  **Dựng hệ thống:** `docker compose up -d --build`
+2.  **Seed dữ liệu (10,000 bản ghi):**
+    `Invoke-RestMethod -Method Post -Uri "http://localhost:3000/api/compare/seed?count=10000"`
+3.  **Thực hiện Benchmark:**
+    `Invoke-RestMethod -Uri "http://localhost:3000/api/compare?category=Electronics"`
+    Lệnh này sẽ trả về so sánh thời gian thực thi:
+    *   `findByCategory`: PostgreSQL vs MongoDB.
+    *   `search`: PostgreSQL (Like) vs MongoDB (Regex).
+
+
+2.1.6. Dọn tài nguyên
+docker compose down -v
+
+
+2.1.7. Đọc thêm
+- TypeORM vs EF Core: Sự khác biệt về cách map và tối ưu hóa câu lệnh.
+- MongoDB C# Driver: Hướng dẫn sử dụng cú pháp LINQ hoặc Filter Builder.
+- B-tree vs LSM-tree: Tìm hiểu sâu cấu trúc lưu trữ của database.
+
+
+2.2. LÝ THUYẾT
+
+2.2.1. Bản chất
+Bản chất của lựa chọn SQL vs NoSQL không phải "cái nào nhanh hơn" mà là query shape 
+nào ăn khớp với mô hình lưu trữ nào. 
+
+- SQL (PostgreSQL): Dữ liệu được chuẩn hóa, chia thành các hàng và cột trên bảng 
+  có cấu trúc cứng. Hỗ trợ index dạng B-tree giúp range query (truy vấn khoảng) và 
+  sắp xếp dữ liệu cực kỳ nhanh. SQL mạnh về JOIN và duy trì tính nhất quán giao dịch 
+  chặt chẽ (ACID).
+- NoSQL (MongoDB): Dữ liệu lưu dưới dạng Document BSON (tương tự JSON). Không cần 
+  JOIN nếu dữ liệu liên quan được nhúng (embed) trực tiếp vào trong một document duy nhất. 
+  Mạnh về tìm kiếm theo Key (Point Lookup) và dễ mở rộng ngang.
+
+* Bảng ánh xạ Query Shape và Database phù hợp:
++------------------------------------+----------------+-------------------------+
+| Query Shape                        | Engine phù hợp | Lý do vật lý            |
++------------------------------------+----------------+-------------------------+
+| Point Lookup (Đọc theo Khoá/Id)    | NoSQL (MongoDB)| Đọc trực tiếp 1 file doc|
+| Range Scan (Tìm theo khoảng giá...) | SQL (Postgre)  | B-Tree index giữ thứ tự |
+| Filter phức tạp có đánh index      | SQL            | Bộ tối ưu hoá SQL tốt   |
+| Đọc nguyên một cây đối tượng lớn   | NoSQL          | Dữ liệu nằm chung 1 doc |
+| Quan hệ nhiều-nhiều phức tạp, JOIN | SQL            | Chuẩn hoá tránh trùng   |
++------------------------------------+----------------+-------------------------+
+
+
+2.2.2. Các trường hợp biên (edge cases) cần lưu ý
+- Warm-up Connection Pool: Lần truy cập đầu tiên luôn rất chậm do tốn thời gian 
+  khởi tạo kết nối vật lý tới DB. Do đó khi benchmark, cần chạy bỏ qua lần đầu tiên.
+- Denormalization quá đà trong NoSQL: Việc lạm dụng embed tài liệu con quá sâu khiến 
+  kích thước document vượt quá giới hạn 16MB của MongoDB, hoặc cập nhật dữ liệu 
+  bị trùng lặp không kiểm soát.
+- Mất Index do query sai cấu trúc: Trong SQL, nếu filter sử dụng hàm (ví dụ: 
+  `LOWER(category)`) mà không đánh Functional Index tương ứng, DB sẽ chuyển sang 
+  quét toàn bộ bảng (Seq Scan), làm sụt giảm hiệu năng nghiêm trọng.
+
+--------------------------------------------------------------------------------
+3. TỔNG KẾT & CÁC CÂU HỎI PHỎNG VẤN THƯỜNG GẶP
+--------------------------------------------------------------------------------
+
+- Câu hỏi 1: Khi nào bạn chọn SQL, khi nào chọn NoSQL?
+  Trả lời: Chọn SQL khi dữ liệu có mối quan hệ phức tạp, cần JOIN nhiều bảng, có 
+  yêu cầu giao dịch ACID nghiêm ngặt (như thanh toán, kế toán). Chọn NoSQL khi 
+  dữ liệu có cấu trúc động, truy cập dạng Key-Value (Point Lookup) đơn giản, cần 
+  ghi dữ liệu tốc độ cao và khả năng scale ngang dễ dàng.
+
+- Câu hỏi 2: Cùng một dataset, vì sao SQL nhanh ở query này nhưng NoSQL nhanh ở query kia?
+  Trả lời: Do cấu trúc vật lý khác nhau. MongoDB đọc nguyên document lên nhanh vì 
+  dữ liệu liên quan đã nằm sẵn một chỗ (không cần JOIN). PostgreSQL xử lý range 
+  scan và filter tốt vì chỉ mục B-tree lưu dữ liệu có thứ tự chặt chẽ.
+
+- Câu hỏi 3: Làm sao để một benchmark SQL vs NoSQL là công bằng?
+  Trả lời: Phải kiểm soát tốt các biến: Seed cùng một tập dữ liệu, chạy các query 
+  có cùng mục đích nghiệp vụ, đảm bảo cả 2 DB đều đã được "làm nóng" (Warm-up) 
+  để kết nối pool được thiết lập, và đối chiếu xem số lượng bản ghi trả về có 
+  khớp nhau hay không.
+
+- Câu hỏi 4: Trong hệ tài chính, vì sao tính nhất quán (ACID) quan trọng hơn tốc độ?
+  Trả lời: Hệ thống tài chính không chấp nhận sai sót dữ liệu. Nếu hệ thống chỉ 
+  đạt Eventual Consistency (Nhất quán cuối cùng), khách hàng có thể thực hiện 
+  chi tiêu kép (Double Spending) do số dư tài khoản chưa được đồng bộ tức thì.
+
+- Câu hỏi 5: Polyglot persistence là gì?
+  Trả lời: Là kiến trúc sử dụng nhiều loại database khác nhau trong cùng một hệ thống. 
+  Ví dụ: Sử dụng SQL để lưu trữ đơn hàng và thanh toán (cần ACID), dùng NoSQL lưu 
+  thông tin giỏ hàng và danh mục sản phẩm (cần schema động và truy xuất nhanh).
+
+- Câu hỏi 6: Làm thế nào để xác minh database thực sự sử dụng index khi truy vấn?
+  Trả lời: Sử dụng lệnh giải thích truy vấn. Trong PostgreSQL dùng `EXPLAIN ANALYZE` 
+  để tìm `Index Scan` thay vì `Seq Scan`. Trong MongoDB dùng `.explain("executionStats")` 
+  để kiểm tra xem có dùng `IXSCAN` thay vì `COLLSCAN` hay không.
+
+
+================================================================================
+II. TỔNG KẾT NHỮNG KIẾN THỨC CẦN NẮM VỮNG (.NET CHUYÊN SÂU)
+================================================================================
+
+Đối với một lập trình viên .NET Core, khi tương tác và so sánh hiệu năng giữa 
+SQL (EF Core) và NoSQL (MongoDB), bạn cần làm chủ các kỹ thuật sau:
+
+1. BULK INSERT TRONG EF CORE VS MONGODB .NET DRIVER
+Khi cần ghi lượng lớn dữ liệu (như hàm Seed 10,000 dòng):
+- EF Core: 
+  * Cú pháp `AddRange()` kết hợp `SaveChangesAsync()` mặc định sẽ tự động tạo lô 
+    (Batching) để gửi dữ liệu về Postgres.
+  * Tuy nhiên, EF Core vẫn phải theo dõi trạng thái đối tượng (Change Tracker). Để 
+    tối ưu hiệu năng ghi hàng loạt, hãy tắt tracker: 
+    `_context.ChangeTracker.AutoDetectChangesEnabled = false;` trước khi AddRange, 
+    hoặc sử dụng các thư viện mở rộng như `EFCore.BulkExtensions`.
+- MongoDB.Driver:
+  * Phương thức `InsertManyAsync()` của MongoDB thực hiện chèn trực tiếp các document 
+    BSON vào mạng mà không có bất kỳ overhead theo dõi thực thể nào, mang lại tốc độ 
+    ghi thô cực kỳ vượt trội so với SQL.
+
+2. LINQ TRANSLATION CỦA EF CORE - HIỂU CÂU QUERY THỰC TẾ
+- Khi viết truy vấn bằng LINQ trong C# (ví dụ: `_context.Products.Where(...)`), EF Core 
+  sẽ phân tích cây biểu thức LINQ để dịch thành câu lệnh SQL thô gửi xuống PostgreSQL.
+- Cạm bẫy: Một số hàm C# không thể dịch sang SQL. Khi đó, EF Core 3.x trở đi sẽ ném 
+  lỗi runtime, hoặc nếu sử dụng các phiên bản cũ hơn, nó sẽ kéo toàn bộ bảng về 
+  RAM của server rồi mới filter ở tầng ứng dụng (Client-side evaluation), gây 
+  treo server khi dữ liệu lớn.
+- Luôn kiểm tra log SQL của EF Core hoặc sử dụng công cụ Profiler để xác nhận câu 
+  lệnh SELECT được dịch ra tối ưu nhất.
+
+3. MAPPED THREAD-SAFETY & LIFETIME CỦA MONGODB CLIENT TRONG C#
+- Trong .NET Dependency Injection, class `MongoClient` được thiết kế để đăng ký 
+  dưới dạng **Singleton**. 
+- Đối tượng `MongoClient` bên trong tự động quản lý một Connection Pool kết nối 
+  tới MongoDB và nó hoàn toàn Thread-safe (an toàn đa luồng). Việc đăng ký Transient 
+  hoặc khởi tạo mới `new MongoClient()` ở mỗi request sẽ phá vỡ connection pool, 
+  gây ra lỗi cạn kiệt cổng kết nối (Port Exhaustion) và làm chậm hệ thống trầm trọng.
+- Ngược lại, `DbContext` của EF Core là một đối tượng phi đa luồng (non-thread-safe) 
+  và bắt buộc phải được đăng ký dưới dạng **Scoped** (tồn tại theo vòng đời request).
+
+4. QUẢN LÝ THUỘC TÍNH ĐỘNG (SCHEMALESS METADATA) TRONG C#
+C# là ngôn ngữ kiểu tĩnh (Strongly Typed), trong khi metadata của sản phẩm là kiểu 
+động (Schemaless). Cách xử lý ở 2 thế giới:
+- SQL (PostgreSQL): Cột `metadata` được định nghĩa kiểu `jsonb` trong database. Trong 
+  C#, ta sử dụng class `JsonDocument` từ namespace `System.Text.Json` để lưu trữ. 
+  Nó cho phép ta truy vấn trực tiếp vào bên trong JSON ở tầng database nhờ EF Core 
+  hỗ trợ chuyển dịch.
+- NoSQL (MongoDB): Metadata được khai báo dưới dạng `Dictionary<string, object>`. 
+  Cần lưu ý: Khi nhận dữ liệu JSON từ Client, ASP.NET Core giải tuần tự thành 
+  `JsonElement`. Class `MongoClient` của MongoDB không biết cách xử lý `JsonElement` 
+  và sẽ báo lỗi khi lưu. Ta phải ánh xạ `JsonElement` sang các kiểu dữ liệu gốc của .NET 
+  (string, double, bool...) thông qua `BsonTypeMapper` trước khi chèn vào MongoDB, 
+  như cách viết hàm `ToMetadataDict` trong `NosqlService.cs`.
+================================================================================
