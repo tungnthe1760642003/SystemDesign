@@ -1,0 +1,308 @@
+name: system-design-demo
+
+services:
+  # ============================================================================
+  # SQL LAYER: PostgreSQL Primary & Replica
+  # ============================================================================
+  primary:
+    image: postgres:16-alpine
+    container_name: pg-primary
+    environment:
+      POSTGRES_DB: orders_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: Cuong123_A
+    ports:
+      - "5432:5432"
+    volumes:
+      - primary_data:/var/lib/postgresql/data
+      - ./init-primary.sql:/docker-entrypoint-initdb.d/01-init.sql
+      - ./pg_hba.conf:/etc/pg_hba.conf
+    command: >
+      postgres
+        -c wal_level=replica
+        -c max_wal_senders=3
+        -c max_replication_slots=3
+        -c hot_standby=on
+        -c hba_file=/etc/pg_hba.conf
+        -c listen_addresses='*'
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d orders_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  replica:
+    image: postgres:16-alpine
+    container_name: pg-replica
+    environment:
+      PGUSER: replicator
+      PGPASSWORD: replicator_pass
+    ports:
+      - "5433:5432"
+    volumes:
+      - replica_data:/var/lib/postgresql/data
+    depends_on:
+      primary:
+        condition: service_healthy
+    entrypoint: |
+      bash -c "
+      if [ ! -f /var/lib/postgresql/data/PG_VERSION ]; then
+        until pg_basebackup -h primary -p 5432 -U replicator -D /var/lib/postgresql/data -Fp -Xs -P -R
+        do
+          sleep 2
+        done
+        touch /var/lib/postgresql/data/standby.signal
+        chown -R postgres:postgres /var/lib/postgresql/data
+      fi
+      exec docker-entrypoint.sh postgres -c hot_standby=on
+      "
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # ============================================================================
+  # CACHE LAYER: Redis
+  # ============================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: redis-cache
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ============================================================================
+  # NOSQL LAYER: MongoDB Sharded Cluster
+  # ============================================================================
+  config-server:
+    image: mongo:7
+    container_name: mongo-config
+    command: mongod --configsvr --replSet configReplSet --port 27019 --bind_ip_all
+    ports:
+      - "27019:27019"
+    volumes:
+      - config_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--port", "27019", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      retries: 5
+
+  init-config:
+    image: mongo:7
+    container_name: init-mongo-config
+    depends_on:
+      config-server:
+        condition: service_healthy
+    command: >
+      mongosh --host config-server --port 27019 --eval '
+        rs.initiate({
+          _id: "configReplSet",
+          configsvr: true,
+          members: [{ _id: 0, host: "config-server:27019" }]
+        });
+      '
+    restart: "no"
+
+  shard1:
+    image: mongo:7
+    container_name: mongo-shard1
+    command: mongod --shardsvr --replSet shard1ReplSet --port 27018 --bind_ip_all
+    ports:
+      - "27018:27018"
+    volumes:
+      - shard1_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--port", "27018", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      retries: 5
+
+  init-shard1:
+    image: mongo:7
+    container_name: init-mongo-shard1
+    depends_on:
+      shard1:
+        condition: service_healthy
+    command: >
+      mongosh --host shard1 --port 27018 --eval '
+        rs.initiate({
+          _id: "shard1ReplSet",
+          members: [{ _id: 0, host: "shard1:27018" }]
+        });
+      '
+    restart: "no"
+
+  shard2:
+    image: mongo:7
+    container_name: mongo-shard2
+    command: mongod --shardsvr --replSet shard2ReplSet --port 27028 --bind_ip_all
+    ports:
+      - "27028:27028"
+    volumes:
+      - shard2_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--port", "27028", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      retries: 5
+
+  init-shard2:
+    image: mongo:7
+    container_name: init-mongo-shard2
+    depends_on:
+      shard2:
+        condition: service_healthy
+    command: >
+      mongosh --host shard2 --port 27028 --eval '
+        rs.initiate({
+          _id: "shard2ReplSet",
+          members: [{ _id: 0, host: "shard2:27028" }]
+        });
+      '
+    restart: "no"
+
+  mongos:
+    image: mongo:7
+    container_name: mongo-router
+    command: mongos --configdb configReplSet/config-server:27019 --bind_ip_all --port 27017
+    ports:
+      - "27017:27017"
+    depends_on:
+      config-server:
+        condition: service_healthy
+      shard1:
+        condition: service_healthy
+      shard2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "mongosh", "--port", "27017", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      retries: 5
+
+  init-router:
+    image: mongo:7
+    container_name: init-mongo-router
+    depends_on:
+      mongos:
+        condition: service_healthy
+      init-config:
+        condition: service_completed_successfully
+      init-shard1:
+        condition: service_completed_successfully
+      init-shard2:
+        condition: service_completed_successfully
+    command: >
+      mongosh --host mongos --port 27017 --eval '
+        sh.addShard("shard1ReplSet/shard1:27018");
+        sh.addShard("shard2ReplSet/shard2:27028");
+        db = db.getSiblingDB("app");
+        db.createCollection("users");
+        sh.enableSharding("app");
+        sh.shardCollection("app.users", { userId: "hashed" });
+      '
+    restart: "no"
+
+  # ============================================================================
+  # APP LAYER: ASP.NET Core Nodes (app-api-1 and app-api-2)
+  # ============================================================================
+  app-api-1:
+    build:
+      context: ../
+      dockerfile: src/SystemDesignDemo/Dockerfile
+    container_name: app-api-1
+    ports:
+      - "5001:3000"
+    environment:
+      - PORT=3000
+      - NODE_NAME=Node-A
+      - PEERS=app-api-2:3000
+      - MODE=CP
+      - POSTGRES_HOST=primary
+      - POSTGRES_PORT=5432
+      - POSTGRES_REPLICA_HOST=replica
+      - POSTGRES_REPLICA_PORT=5432
+      - POSTGRES_DB=orders_db
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=Cuong123_A
+      - MONGO_URI=mongodb://mongos:27017
+      - REDIS_CONNECTION=redis:6379
+    depends_on:
+      primary:
+        condition: service_healthy
+      replica:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mongos:
+        condition: service_healthy
+    # Đặt cựu giới hạn CPU cho bài học 2 (0.5 CPU, 256MB RAM)
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    restart: unless-stopped
+
+  app-api-2:
+    build:
+      context: ../
+      dockerfile: src/SystemDesignDemo/Dockerfile
+    container_name: app-api-2
+    ports:
+      - "5002:3000"
+    environment:
+      - PORT=3000
+      - NODE_NAME=Node-B
+      - PEERS=app-api-1:3000
+      - MODE=CP
+      - POSTGRES_HOST=primary
+      - POSTGRES_PORT=5432
+      - POSTGRES_REPLICA_HOST=replica
+      - POSTGRES_REPLICA_PORT=5432
+      - POSTGRES_DB=orders_db
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=Cuong123_A
+      - MONGO_URI=mongodb://mongos:27017
+      - REDIS_CONNECTION=redis:6379
+    depends_on:
+      primary:
+        condition: service_healthy
+      replica:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mongos:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    restart: unless-stopped
+
+  # ============================================================================
+  # INGRESS LAYER: Nginx Load Balancer
+  # ============================================================================
+  nginx-lb:
+    image: nginx:alpine
+    container_name: nginx-lb
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - app-api-1
+      - app-api-2
+    restart: unless-stopped
+
+volumes:
+  primary_data: {}
+  replica_data: {}
+  config_data: {}
+  shard1_data: {}
+  shard2_data: {}
